@@ -39,31 +39,83 @@ ioLookup :: (Applicative m) => m [DNS.ResourceRecord] -> QuestionLookup m
 ioLookup records q =
     lookupRecord <$> records <*> pure q
 
+{- | Answers a question from a flat list of records.
+
+Names compare case-insensitively, with or without a trailing dot.
+
+When no record owns the queried name, a wildcard may answer it (RFC 4592):
+find the closest encloser (the nearest ancestor of the queried name that
+owns a record or has records below it), and if @*.\<closest encloser\>@ owns
+records, answer from those with the queried name as owner. A name that owns
+records of any type, or that has records below it, is never answered by a
+wildcard.
+-}
 lookupRecord :: [DNS.ResourceRecord] -> DNS.Question -> [DNS.ResourceRecord]
 lookupRecord records DNS.Question{DNS.qname = qname, DNS.qtype = qtype} =
-    let
-        exacts = filter matchExact records
-        cnamed = filter matchCName records
-        recursedOnce = filter (matchCNameRecursion cnamed) records
-     in
-        exacts <> cnamed <> recursedOnce
+    case sourceName of
+        Nothing -> []
+        Just src ->
+            let
+                exacts = filter (matchExact src) records
+                cnamed = filter (matchCName src) records
+                recursedOnce = filter (matchCNameRecursion cnamed) records
+             in
+                map (renameOwner src) (exacts <> cnamed) <> recursedOnce
   where
-    qname' = downcase qname
+    qname' = normalizeName qname
 
-    matchExact (DNS.ResourceRecord name_ qtyp_ _ _ _) =
-        qtyp_ == qtype && downcase name_ == qname'
+    names :: [Text]
+    names = map (normalizeName . DNS.rrname) records
 
-    matchCName (DNS.ResourceRecord name_ qtyp_ _ _ _) =
-        qtyp_ == DNS.CNAME && downcase name_ == qname'
+    sourceName :: Maybe Text
+    sourceName = wildcardSource names qname'
+
+    -- synthesized answers carry the queried name as owner
+    renameOwner :: Text -> DNS.ResourceRecord -> DNS.ResourceRecord
+    renameOwner src rr
+        | src == qname' = rr
+        | otherwise = rr{DNS.rrname = qname}
+
+    matchExact src (DNS.ResourceRecord name_ qtyp_ _ _ _) =
+        qtyp_ == qtype && normalizeName name_ == src
+
+    matchCName src (DNS.ResourceRecord name_ qtyp_ _ _ _) =
+        qtyp_ == DNS.CNAME && normalizeName name_ == src
 
     matchCNameRecursion :: [DNS.ResourceRecord] -> DNS.ResourceRecord -> Bool
     matchCNameRecursion cnames (DNS.ResourceRecord name_ qtyp_ _ _ _) =
-        qtyp_ == qtype && any (matchCNameRecord (downcase name_)) cnames
+        qtyp_ == qtype && any (matchCNameRecord (normalizeName name_)) cnames
 
-    matchCNameRecord recordName (DNS.ResourceRecord _ _ _ _ (DNS.RD_CNAME cnamedName)) = downcase cnamedName == recordName
+    matchCNameRecord recordName (DNS.ResourceRecord _ _ _ _ (DNS.RD_CNAME cnamedName)) = normalizeName cnamedName == recordName
     matchCNameRecord _ _ = False
 
-    downcase x = Text.toLower $ Text.decodeUtf8 x -- todo: better for dns
+{- | The owner name whose records answer a query for the given (normalized)
+name: the name itself when it exists, else the wildcard at its closest
+encloser when that wildcard owns records, else nothing.
+-}
+wildcardSource :: [Text] -> Text -> Maybe Text
+wildcardSource names qname
+    | nameExists qname = Just qname
+    | otherwise = case filter nameExists (ancestors qname) of
+        [] -> Nothing
+        (closestEncloser : _) ->
+            let wildcard = "*." <> closestEncloser
+             in if wildcard `elem` names then Just wildcard else Nothing
+  where
+    -- a name exists when it owns records or is an empty non-terminal
+    nameExists n = any (\x -> x == n || ("." <> n) `Text.isSuffixOf` x) names
+
+    -- strict ancestors, nearest first (root excluded)
+    ancestors n = case Text.breakOn "." n of
+        (_, rest)
+            | Text.length rest <= 1 -> []
+            | otherwise -> let parent = Text.drop 1 rest in parent : ancestors parent
+
+-- | Lowercased, with a trailing dot.
+normalizeName :: ByteString -> Text
+normalizeName bs =
+    let t = Text.toLower $ Text.decodeUtf8 bs -- todo: better for dns
+     in if Text.isSuffixOf "." t then t else t <> "."
 
 pureLookup :: (Applicative m) => [DNS.ResourceRecord] -> QuestionLookup m
 pureLookup records = ioLookup (pure records)
