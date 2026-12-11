@@ -105,6 +105,7 @@ data RegistrationFailedReason
     | ProxiedError
     | IPLookupError
     | IPParsingError
+    | LeafNameError
     deriving (Show)
 
 data Registrations
@@ -221,6 +222,7 @@ handleAutoRegister rt dnsleaf apex sockaddr Nothing (Just hmac) = do
                 runTracer (tracer rt) $ RegistrationFailed AuthError
             throwError err403
         Just success -> do
+            rejectInvalidLeaf rt dnsleaf
             case ipport of
                 Nothing -> do
                     liftIO $ do
@@ -248,10 +250,12 @@ handleTextRegister rt dnsleaf textval apex (Just hmac) = do
                 Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
                 runTracer (tracer rt) $ RegistrationFailed AuthError
             throwError err403
-        Just success -> liftIO $ do
-            rr <- addText success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf textval
-            runTracer (tracer rt) $ RegistrationSuccess rr
-            pure (dnsleaf, textval)
+        Just success -> do
+            rejectInvalidLeaf rt dnsleaf
+            liftIO $ do
+                rr <- addText success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf textval
+                runTracer (tracer rt) $ RegistrationSuccess rr
+                pure (dnsleaf, textval)
 
 handleARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
 handleARegister rt _ _ _ Nothing = do
@@ -269,6 +273,7 @@ handleARegister rt dnsleaf textval apex (Just hmac) = do
                 runTracer (tracer rt) $ RegistrationFailed AuthError
             throwError err403
         Just success -> do
+            rejectInvalidLeaf rt dnsleaf
             let ipv4 = IPv4.decode textval
             case ipv4 of
                 Nothing -> do
@@ -297,6 +302,7 @@ handleAAAARegister rt dnsleaf textval apex (Just hmac) = do
                 runTracer (tracer rt) $ RegistrationFailed AuthError
             throwError err403
         Just success -> do
+            rejectInvalidLeaf rt dnsleaf
             let ipv6 = IPv6.decode textval
             case ipv6 of
                 Nothing -> do
@@ -313,6 +319,26 @@ handleListRegistrations :: Runtime -> Maybe ChallengeAttempt -> Handler Registra
 handleListRegistrations rt _ = do
     rrs <- liftIO $ readRRs rt
     pure $ Registrations $ map show rrs
+
+{- | A leaf may start with the wildcard label @*@ (e.g., @*@ or @*.tun@), which
+then answers for any name below it with no more specific record.  A @*@
+anywhere else is refused.
+-}
+validLeaf :: DNSLeafName -> Bool
+validLeaf leaf =
+    let rest = case Text.stripPrefix "*" leaf of
+            Just r | Text.null r || "." `Text.isPrefixOf` r -> r
+            _ -> leaf
+     in not ("*" `Text.isInfixOf` rest)
+
+rejectInvalidLeaf :: Runtime -> DNSLeafName -> Handler ()
+rejectInvalidLeaf rt leaf
+    | validLeaf leaf = pure ()
+    | otherwise = do
+        liftIO $ do
+            Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
+            runTracer (tracer rt) $ RegistrationFailed LeafNameError
+        throwError err400
 
 -- (apex?, txt)
 type HashedPart = (Maybe Text, Text)

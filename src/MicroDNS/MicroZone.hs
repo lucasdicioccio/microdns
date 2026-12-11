@@ -153,9 +153,19 @@ srvRecord = do
     !val <- Text.encodeUtf8 <$> domainName
     pure $ DNS.ResourceRecord domain DNS.SRV DNS.classIN 300 $ DNS.RD_SRV priority 1 port val
 
+-- | The owner of a record: @\@@ for the apex, or a name whose leftmost label
+-- may be the wildcard @*@ (e.g., @*.example.com.@, or @*@ below the apex).
 apexOrDomainName :: Parser Text
 apexOrDomainName =
-    (string "@" *> pure "") <|> domainName
+    (string "@" *> pure "") <|> wildcardOrDomainName
+
+wildcardOrDomainName :: Parser Text
+wildcardOrDomainName = do
+    star <- option "" (string "*")
+    rest <- domainName
+    if Text.null star || Text.null rest || "." `Text.isPrefixOf` rest
+        then pure (star <> rest)
+        else fail "a wildcard '*' must be a whole leftmost label (e.g., *.example.com.)"
 
 domainName :: Parser Text
 domainName =

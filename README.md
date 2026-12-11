@@ -95,6 +95,11 @@ Exposing A or AAAA records (syntax follows [using Net.IPv{4,6} decode](https://h
 - `POST /register/a/:subzone/:value?apex=:apex`
 - `POST /register/aaaa/:subzone/:value?apex=:apex`
 
+A subzone may start with the wildcard label `*` (URL-encoded as `%2A`, e.g.,
+`POST /register/a/%2A.tun/192.0.2.9?apex=example.com.`): the record then
+answers any name below `tun.example.com.` that has no records of its own. A `*`
+anywhere else in the subzone is refused with a 400.
+
 Expose `TXT ${subzone}.${apex} ${value}` (mostly for ACME-challenge token).
 - `POST /register/txt/:subzone/:value?apex=:apex`
 
@@ -125,7 +130,7 @@ An example file with comments is as follows:
 ```
 -- comments start with "--"
 -- all records have fixed TTL to 300
--- there are no wildcards
+-- a leftmost "*" label is a wildcard (RFC 4592): it answers names below it that have no records of their own
 -- the @ special syntax replaces the current apex in some records (from the commandline or overriden)
 -- otherwise, all domain names are fqdns
 
@@ -148,6 +153,11 @@ MX example.com. 100 spool.example.com.
 -- CNAME
 
 CNAME dir.example.com. directory.example.com
+
+-- wildcards: any name below wild.example.com. without its own records gets this A
+A *.wild.example.com. 5.6.7.8
+-- a name with records of its own (of any type) is not answered by the wildcard
+TXT exact.wild.example.com. "no A here"
 
 -- SRV have only priority
 SRV _altweb._tcp.example.com. 10 8080 1.2.3.4
