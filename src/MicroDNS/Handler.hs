@@ -6,6 +6,9 @@ import Control.Monad (forever, void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
 import Data.Coerce (coerce)
+import Data.List (nub, sortOn)
+import Data.Maybe (isJust, listToMaybe)
+import Data.Ord (Down (..))
 import Data.Streaming.Network (bindPortUDP)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -120,25 +123,125 @@ normalizeName bs =
 pureLookup :: (Applicative m) => [DNS.ResourceRecord] -> QuestionLookup m
 pureLookup records = ioLookup (pure records)
 
-handleQuestion :: Runtime -> QuestionLookup IO -> Handler
+-- | What an authoritative server says to one question.
+data Answer
+    = Answer
+    { answerRCode :: DNS.RCODE
+    , answerRecords :: [DNS.ResourceRecord]
+    , authorityRecords :: [DNS.ResourceRecord]
+    }
+    deriving (Show, Eq)
+
+type AnswerLookup m = DNS.Question -> m Answer
+
+ioAnswer :: (Functor m) => [Apex] -> m [DNS.ResourceRecord] -> AnswerLookup m
+ioAnswer apexes records q =
+    (\rrs -> answerQuestion apexes rrs q) <$> records
+
+{- | Answers a question as the authoritative server for the given zone apexes.
+
+Every apex owns an SOA and NS records: the ones in the records when there
+are some, else synthesised ones (see 'withApexRecords').
+
+For a name inside one of the zones (the closest apex wins):
+
+* records of the asked type (or a CNAME) answer NOERROR with them;
+* a name that exists with other types only (it owns records, has records
+  below it, or a wildcard covers it) answers NOERROR with no records;
+* any other name answers NXDOMAIN.
+
+The two negative answers carry the zone's SOA in the authority section
+(RFC 2308). A name outside every zone answers NOERROR with whatever records
+match it, as before.
+-}
+answerQuestion :: [Apex] -> [DNS.ResourceRecord] -> DNS.Question -> Answer
+answerQuestion apexes records0 q =
+    case zone of
+        Nothing -> Answer DNS.NoErr found []
+        Just apexName
+            | not (null found) -> Answer DNS.NoErr found []
+            | nameExists -> Answer DNS.NoErr [] (soaOf apexName)
+            | otherwise -> Answer DNS.NameErr [] (soaOf apexName)
+  where
+    records = withApexRecords apexes records0
+    found = lookupRecord records q
+    qname' = normalizeName (DNS.qname q)
+
+    zone :: Maybe Text
+    zone =
+        listToMaybe $
+            sortOn (Down . Text.length) $
+                filter (`inZone` qname') $
+                    map apexName apexes
+
+    nameExists :: Bool
+    nameExists = isJust $ wildcardSource (map (normalizeName . DNS.rrname) records) qname'
+
+    soaOf :: Text -> [DNS.ResourceRecord]
+    soaOf n = filter (ownsType DNS.SOA n) records
+
+{- | Adds an NS and an SOA record at each apex that has none in the records.
+
+The synthesised NS names the apex itself as its nameserver. The synthesised
+SOA names the apex's first NS as primary, @hostmaster.\<apex\>@ as contact,
+serial 1, and a negative-caching TTL of 300 seconds (the zone's record TTL).
+-}
+withApexRecords :: [Apex] -> [DNS.ResourceRecord] -> [DNS.ResourceRecord]
+withApexRecords apexes records =
+    records <> concatMap synthesise (nub $ map getApex apexes)
+  where
+    synthesise :: ByteString -> [DNS.ResourceRecord]
+    synthesise apex =
+        let n = normalizeName apex
+            existingNS = filter (ownsType DNS.NS n) records
+            newNS = [DNS.ResourceRecord apex DNS.NS DNS.classIN 300 (DNS.RD_NS apex) | null existingNS]
+            primary = case [target | DNS.ResourceRecord _ _ _ _ (DNS.RD_NS target) <- existingNS <> newNS] of
+                (target : _) -> target
+                [] -> apex
+            newSOA =
+                [ DNS.ResourceRecord apex DNS.SOA DNS.classIN 300 $
+                    DNS.RD_SOA primary ("hostmaster." <> apex) 1 3600 600 86400 300
+                | not (any (ownsType DNS.SOA n) records)
+                ]
+         in newNS <> newSOA
+
+ownsType :: DNS.TYPE -> Text -> DNS.ResourceRecord -> Bool
+ownsType typ n rr = DNS.rrtype rr == typ && normalizeName (DNS.rrname rr) == n
+
+apexName :: Apex -> Text
+apexName = normalizeName . getApex
+
+-- | Whether a (normalized) name is the (normalized) apex or below it.
+inZone :: Text -> Text -> Bool
+inZone apex n = apex == n || apex == "." || ("." <> apex) `Text.isSuffixOf` n
+
+handleQuestion :: Runtime -> AnswerLookup IO -> Handler
 handleQuestion rt lookup (Request _ DNS.DNSMessage{DNS.header = hdr, DNS.question = q}) = \respond -> do
     Prometheus.incCounter $ cnt_messages $ counters rt
-    rrs <- traverse countingLookup q
+    answers <- traverse countingLookup q
+    let rrs = concatMap answerRecords answers
     Prometheus.incCounter $ cnt_responses $ counters rt
     Prometheus.addCounter (cnt_rrs $ counters rt) (fromIntegral $ length rrs)
-    respond $ respondRRs $ concat rrs
+    respond $ respondAnswers answers
   where
-    countingLookup :: QuestionLookup IO
+    countingLookup :: AnswerLookup IO
     countingLookup q = do
         let fqdn = Text.decodeUtf8 $ DNS.qname q
         let qtype = Text.pack $ show $ DNS.qtype q
         Prometheus.withLabel (cnt_questions $ counters rt) (fqdn, qtype) Prometheus.incCounter
         lookup q
-    respondRRs :: [DNS.ResourceRecord] -> Response
-    respondRRs rrs =
-        RespondMessage $
-            DNS.defaultResponse
-                { DNS.header = (DNS.header DNS.defaultResponse){DNS.identifier = DNS.identifier hdr}
-                , DNS.question = q
-                , DNS.answer = rrs
-                }
+    respondAnswers :: [Answer] -> Response
+    respondAnswers answers =
+        let defaultHeader = DNS.header DNS.defaultResponse
+            rcode = maybe DNS.NoErr answerRCode (listToMaybe answers)
+         in RespondMessage $
+                DNS.defaultResponse
+                    { DNS.header =
+                        defaultHeader
+                            { DNS.identifier = DNS.identifier hdr
+                            , DNS.flags = (DNS.flags defaultHeader){DNS.rcode = rcode}
+                            }
+                    , DNS.question = q
+                    , DNS.answer = concatMap answerRecords answers
+                    , DNS.authority = nub $ concatMap authorityRecords answers
+                    }

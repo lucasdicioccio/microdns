@@ -10,6 +10,7 @@ module MicroDNS.MicroZone (
 
     -- * exploitation
     collectDirectives,
+    collectApexes,
 ) where
 
 import qualified Data.ByteString as ByteString
@@ -79,6 +80,8 @@ record =
         , caaRecord
         , cnameRecord
         , mxRecord
+        , nsRecord
+        , soaRecord
         , srvRecord
         ]
 
@@ -140,6 +143,29 @@ mxRecord = do
     !val <- Text.encodeUtf8 <$> domainName
     pure $ DNS.ResourceRecord domain DNS.MX DNS.classIN 300 $ DNS.RD_MX priority val
 
+nsRecord :: Parser DNS.ResourceRecord
+nsRecord = do
+    _ <- string "NS"
+    _ <- space
+    !domain <- Text.encodeUtf8 <$> apexOrDomainName
+    _ <- space
+    !val <- Text.encodeUtf8 <$> domainName
+    pure $ DNS.ResourceRecord domain DNS.NS DNS.classIN 300 $ DNS.RD_NS val
+
+{- | @SOA \<owner\> \<primary nameserver\> \<contact mailbox\>@: serial 1,
+refresh 3600, retry 600, expire 86400, negative-caching TTL 300.
+-}
+soaRecord :: Parser DNS.ResourceRecord
+soaRecord = do
+    _ <- string "SOA"
+    _ <- space
+    !domain <- Text.encodeUtf8 <$> apexOrDomainName
+    _ <- space
+    !mname <- Text.encodeUtf8 <$> domainName
+    _ <- space
+    !rname <- Text.encodeUtf8 <$> domainName
+    pure $ DNS.ResourceRecord domain DNS.SOA DNS.classIN 300 $ DNS.RD_SOA mname rname 1 3600 600 86400 300
+
 srvRecord :: Parser DNS.ResourceRecord
 srvRecord = do
     _ <- string "SRV"
@@ -153,8 +179,9 @@ srvRecord = do
     !val <- Text.encodeUtf8 <$> domainName
     pure $ DNS.ResourceRecord domain DNS.SRV DNS.classIN 300 $ DNS.RD_SRV priority 1 port val
 
--- | The owner of a record: @\@@ for the apex, or a name whose leftmost label
--- may be the wildcard @*@ (e.g., @*.example.com.@, or @*@ below the apex).
+{- | The owner of a record: @\@@ for the apex, or a name whose leftmost label
+may be the wildcard @*@ (e.g., @*.example.com.@, or @*@ below the apex).
+-}
 apexOrDomainName :: Parser Text
 apexOrDomainName =
     (string "@" *> pure "") <|> wildcardOrDomainName
@@ -208,7 +235,7 @@ collectDirectives defaultApex zones =
     go defaultApex [] (directives zones)
   where
     go :: Apex -> [DNS.ResourceRecord] -> [Directive] -> [DNS.ResourceRecord]
-    go _ xs [] = xs
+    go _ xs [] = reverse xs
     go a xs ((Comment _) : ds) = go a xs ds
     go _ xs ((Command (SetApex a)) : ds) = go (apexFromText a) xs ds
     go a xs ((Record rec) : ds) = go a (adapt a rec : xs) ds
@@ -224,3 +251,8 @@ collectDirectives defaultApex zones =
 
     matchSuffix :: Apex -> DNS.ResourceRecord -> Bool
     matchSuffix apex rr = getApex apex `ByteString.isSuffixOf` getApex (apexify $ DNS.rrname rr)
+
+-- | The zone apexes: the default one, then every @microdns:apex@ command.
+collectApexes :: Apex -> ZoneFile -> [Apex]
+collectApexes defaultApex zones =
+    defaultApex : [apexFromText a | Command (SetApex a) <- directives zones]

@@ -12,6 +12,12 @@
   the web API and the DNS socket bind to: a literal address such as
   `127.0.0.1` or `::1`, or `*4`, `*6`, `*`. The default stays `*4` (every
   IPv4 address), as before.
+* SOA and NS for each zone apex (`--dnsApex` and every `microdns:apex`): new
+  `NS` and `SOA` zone-file records, else synthesised ones (NS: the apex itself;
+  SOA: the first NS as primary, `hostmaster.<apex>` as contact).
+* A name inside a zone with no records answers NXDOMAIN instead of NOERROR;
+  negative answers (NXDOMAIN, and NOERROR with no records) carry the zone's SOA
+  in the authority section.
 
 ## 0.1.0.0 -- YYYY-mm-dd
 

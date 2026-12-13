@@ -32,6 +32,12 @@ TXT exact.wild.example.com. "no A here"
 -- SRV have only priority
 SRV _altweb._tcp.example.com. 10 8080 1.2.3.4
 
+-- NS and SOA for an apex: each apex (--dnsApex, and every microdns:apex below)
+-- gets an NS naming the apex itself and an SOA when the file gives none
+NS @ ns1.example.com.
+-- SOA takes the primary nameserver and the contact mailbox (serial 1, negative TTL 300)
+SOA @ ns1.example.com. hostmaster.example.com.
+
 microdns:apex other.example.com.
 
 TXT @ "apex syntax in other.example.com."
