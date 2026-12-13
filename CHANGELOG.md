@@ -6,6 +6,8 @@
   (`A *.tun.example.com. 192.0.2.1`) and in registration subzones, and answers
   any name below it that has no records of its own.
 * Names in lookups compare case-insensitively with or without a trailing dot.
+* `POST /register/a` stores the address as given; it used to store it with its
+  octets reversed (1.2.3.4 answered as 4.3.2.1). A `cabal test` suite covers it.
 
 ## 0.1.0.0 -- YYYY-mm-dd
 
