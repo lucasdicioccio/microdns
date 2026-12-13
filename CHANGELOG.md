@@ -1,6 +1,6 @@
 # Revision history for microdns
 
-## Unreleased
+## 0.3.0.0 -- 2026-12-13
 
 * Wildcard records (RFC 4592): a leftmost `*` label is accepted in zone files
   (`A *.tun.example.com. 192.0.2.1`) and in registration subzones, and answers
