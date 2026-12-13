@@ -178,6 +178,14 @@ cabal run -- microdns plain --dnsPort 5454 --dnsApex example.com. --webHmacSecre
 
 then `dig +short @127.0.0.1 -p5354 example.com 1.2.3.4` .
 
+Both sockets bind every IPv4 address (`0.0.0.0`) by default. `--webBindAddress`
+and `--dnsBindAddress` pick another address for the web API and the DNS
+socket: a literal (`127.0.0.1`, `::1`, a host's public address) or a wildcard
+(`*4` every IPv4 address, `*6` every IPv6 address, `*` either). For instance
+`--webBindAddress 127.0.0.1` keeps the API off the network, and binding DNS
+on the public address avoids colliding with `systemd-resolved`'s stub on
+`127.0.0.53:53`.
+
 ## Website
 
 The site in [`website/`](website) is a [Kitchen-Sink](https://kitchensink-tech.github.io/)
