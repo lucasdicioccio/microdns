@@ -19,7 +19,7 @@ maintainer:         lucas@dicioccio.fr
 -- A copyright notice.
 -- copyright:
 category: Networking
-extra-source-files: CHANGELOG.md
+extra-doc-files: CHANGELOG.md
 
 executable microdns
     main-is:          Main.hs

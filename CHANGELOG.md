@@ -19,6 +19,14 @@
   negative answers (NXDOMAIN, and NOERROR with no records) carry the zone's SOA
   in the authority section.
 
-## 0.1.0.0 -- YYYY-mm-dd
+## 0.2.0.0 -- 2026-09-30
+
+* Depends on `prodapi-core` and `prodapi-web` instead of `prodapi`; the status
+  page lists the versions of both.
+* The upper bound on `base` is relaxed from `< 4.20` to `< 5`.
+* The README shows an example usage, with a sample zone file in
+  `fixtures/example.mzone`.
+
+## 0.1.0.0 -- 2024-04-22
 
 * First version. Released on an unsuspecting world.
