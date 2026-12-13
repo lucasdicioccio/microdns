@@ -75,10 +75,10 @@ main = do
                     (serveApi appRuntime)
                     (Proxy @Api)
     dnsrt <- MicroDNS.initRuntime (bindHost $ dnsBindAddress args) (coerce $ dnsPort args) tracePrint
-    configRRs <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
+    (apexes, configRRs) <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
     _ <- traverse print configRRs
     let combinedRRs = DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime) <> pure configRRs
-    let dnsapp = MicroDNS.handleQuestion dnsrt (MicroDNS.ioLookup combinedRRs)
+    let dnsapp = MicroDNS.handleQuestion dnsrt (MicroDNS.ioAnswer apexes combinedRRs)
 
     let dns = MicroDNS.serve dnsrt dnsapp
     let web = runWebApp args webapp
@@ -112,12 +112,12 @@ main = do
     apiStatus :: IO Text
     apiStatus = pure "ok"
 
-    loadConfigRRs :: MicroDNS.Apex -> FilePath -> IO [DNS.ResourceRecord]
+    loadConfigRRs :: MicroDNS.Apex -> FilePath -> IO ([MicroDNS.Apex], [DNS.ResourceRecord])
     loadConfigRRs apex zfile = do
         zonecontent <- Megaparsec.parse MicroDNS.zoneFile zfile <$> Text.readFile zfile
         case zonecontent of
             Left err -> error $ show err
-            Right zones -> pure $ MicroDNS.collectDirectives apex zones
+            Right zones -> pure (MicroDNS.collectApexes apex zones, MicroDNS.collectDirectives apex zones)
 
 type Api = DynamicRegistration.Api
 

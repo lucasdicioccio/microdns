@@ -162,11 +162,24 @@ TXT exact.wild.example.com. "no A here"
 -- SRV have only priority
 SRV _altweb._tcp.example.com. 10 8080 1.2.3.4
 
+-- NS and SOA for an apex: each apex (--dnsApex, and every microdns:apex below)
+-- gets an NS naming the apex itself and an SOA when the file gives none
+NS @ ns1.example.com.
+-- SOA takes the primary nameserver and the contact mailbox (serial 1, negative TTL 300)
+SOA @ ns1.example.com. hostmaster.example.com.
+
 microdns:apex other.example.com.
 
 TXT @ "apex syntax in other.example.com."
 
 ```
+
+The zones microdns answers for are the apex given with `--dnsApex` and every
+apex named by a `microdns:apex` directive. Inside them, microdns answers like
+an authoritative server: a name with no records at all (and no wildcard
+covering it) gets NXDOMAIN, a name that has records of other types only gets
+NOERROR with no answer, and both carry the zone's SOA in the authority
+section. Names outside every zone get NOERROR with no answer.
 
 # Example
 
