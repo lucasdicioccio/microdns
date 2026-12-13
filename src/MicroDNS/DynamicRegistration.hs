@@ -33,6 +33,7 @@ import Servant
 import Servant.Server
 
 import MicroDNS.Handler (Apex (..), apexFromText)
+import MicroDNS.IPAddress (ipv4ToIP)
 
 type Api =
     AutoRegisterApi
@@ -282,7 +283,7 @@ handleARegister rt dnsleaf textval apex (Just hmac) = do
                         runTracer (tracer rt) $ RegistrationFailed IPParsingError
                     throwError err400
                 Just ip -> liftIO $ do
-                    rr <- addRRa success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf (IP.IPv4 $ IP.fromHostAddress $ IPv4.getIPv4 ip)
+                    rr <- addRRa success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf (ipv4ToIP ip)
                     runTracer (tracer rt) $ RegistrationSuccess rr
                     pure (dnsleaf, textval)
 
