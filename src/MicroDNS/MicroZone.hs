@@ -152,8 +152,9 @@ nsRecord = do
     !val <- Text.encodeUtf8 <$> domainName
     pure $ DNS.ResourceRecord domain DNS.NS DNS.classIN 300 $ DNS.RD_NS val
 
--- | @SOA \<owner\> \<primary nameserver\> \<contact mailbox\>@: serial 1,
--- refresh 3600, retry 600, expire 86400, negative-caching TTL 300.
+{- | @SOA \<owner\> \<primary nameserver\> \<contact mailbox\>@: serial 1,
+refresh 3600, retry 600, expire 86400, negative-caching TTL 300.
+-}
 soaRecord :: Parser DNS.ResourceRecord
 soaRecord = do
     _ <- string "SOA"
@@ -178,8 +179,9 @@ srvRecord = do
     !val <- Text.encodeUtf8 <$> domainName
     pure $ DNS.ResourceRecord domain DNS.SRV DNS.classIN 300 $ DNS.RD_SRV priority 1 port val
 
--- | The owner of a record: @\@@ for the apex, or a name whose leftmost label
--- may be the wildcard @*@ (e.g., @*.example.com.@, or @*@ below the apex).
+{- | The owner of a record: @\@@ for the apex, or a name whose leftmost label
+may be the wildcard @*@ (e.g., @*.example.com.@, or @*@ below the apex).
+-}
 apexOrDomainName :: Parser Text
 apexOrDomainName =
     (string "@" *> pure "") <|> wildcardOrDomainName
