@@ -9,13 +9,15 @@ module Main where
 
 import Control.Concurrent.Async
 import Data.Coerce (coerce)
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe)
+import Data.String (fromString)
 import qualified Network.DNS as DNS
 
 import Options.Generic
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
+import qualified Data.Text as Text
 import qualified Data.Text.IO as Text
 import qualified Network.Wai.Handler.Warp as Warp
 import qualified Network.Wai.Handler.WarpTLS as Warp
@@ -37,15 +39,19 @@ data Params
     = Plain
         { dnsPort :: Int <?> "DNS port number"
         , dnsApex :: Text <?> "delegated DNS apex"
+        , dnsBindAddress :: Maybe Text <?> "address the DNS socket binds to (default: *4, every IPv4 address)"
         , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
+        , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , zoneFile :: FilePath <?> "zonefile"
         }
     | Tls
         { dnsPort :: Int <?> "DNS port number"
         , dnsApex :: Text <?> "delegated DNS apex"
+        , dnsBindAddress :: Maybe Text <?> "address the DNS socket binds to (default: *4, every IPv4 address)"
         , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
+        , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , certFile :: FilePath <?> "certificate file"
         , keyFile :: FilePath <?> "key file"
         , zoneFile :: FilePath <?> "zonefile"
@@ -68,7 +74,7 @@ main = do
                     (statusPage <> versionsSection [("prodapi-core", Paths_prodapi_core.version), ("prodapi-web", Paths_prodapi_web.version)])
                     (serveApi appRuntime)
                     (Proxy @Api)
-    dnsrt <- MicroDNS.initRuntime (coerce $ dnsPort args) tracePrint
+    dnsrt <- MicroDNS.initRuntime (bindHost $ dnsBindAddress args) (coerce $ dnsPort args) tracePrint
     configRRs <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
     _ <- traverse print configRRs
     let combinedRRs = DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime) <> pure configRRs
@@ -85,13 +91,23 @@ main = do
     pure ()
   where
     runWebApp :: Params -> Application -> IO ()
-    runWebApp params@(Plain _ _ _ _ _) webapp =
-        let warpSettings = Warp.setPort (coerce $ webPort params) $ Warp.defaultSettings
-         in Warp.runSettings warpSettings webapp
-    runWebApp params@(Tls _ _ _ _ _ _ _) webapp =
+    runWebApp params@Plain{} webapp =
+        Warp.runSettings (webSettings params) webapp
+    runWebApp params@Tls{} webapp =
         let tlsSettings = Warp.tlsSettings (coerce $ certFile params) (coerce $ keyFile params)
-            warpTlsSettings = Warp.setPort (coerce $ webPort params) $ Warp.defaultSettings
-         in Warp.runTLS tlsSettings warpTlsSettings webapp
+         in Warp.runTLS tlsSettings (webSettings params) webapp
+
+    webSettings :: Params -> Warp.Settings
+    webSettings params =
+        Warp.setHost (bindHost $ webBindAddress params) $
+            Warp.setPort (coerce $ webPort params) $
+                Warp.defaultSettings
+
+    -- An address flag as a warp/streaming-commons HostPreference: a literal
+    -- address (127.0.0.1, ::1) or a wildcard (*4, *6, *). Absent means *4,
+    -- every IPv4 address, which is what microdns always did.
+    bindHost :: Maybe Text <?> help -> Warp.HostPreference
+    bindHost = fromString . Text.unpack . fromMaybe "*4" . unHelpful
 
     apiStatus :: IO Text
     apiStatus = pure "ok"

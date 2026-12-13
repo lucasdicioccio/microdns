@@ -61,12 +61,19 @@ answers `1.2.3.4`, the `A` record in
 The options are:
 
 - `--dnsPort`: the UDP port answering DNS queries.
+- `--dnsBindAddress` (optional): the address the DNS socket binds to.
 - `--dnsApex`: the delegated DNS apex.
 - `--webPort`: the TCP port of the configuration API.
+- `--webBindAddress` (optional): the address the configuration API binds to.
 - `--webHmacSecretFile`: the file holding the shared secret that
   authenticates [dynamic registrations](/dynamic-registration.html).
 - `--zoneFile`: the [MicroZone file](/microzone-files.html) with the fixed
   records.
+
+Both bind addresses default to `*4`, every IPv4 address (`0.0.0.0`). They
+take a literal address (`127.0.0.1`, `::1`) or a wildcard (`*4`, `*6` for
+every IPv6 address, `*` for either). `--webBindAddress 127.0.0.1` keeps the
+configuration API off the network.
 
 The `tls` command takes the same options plus `--certFile` and `--keyFile`,
 and serves the configuration API over HTTPS.

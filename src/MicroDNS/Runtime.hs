@@ -5,7 +5,7 @@ module MicroDNS.Runtime where
 import Control.Monad (forever, void)
 import Data.ByteString (ByteString)
 import Data.Coerce (coerce)
-import Data.Streaming.Network (bindPortUDP)
+import Data.Streaming.Network (HostPreference, bindPortUDP)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -58,9 +58,9 @@ data Runtime = Runtime
     , counters :: Counters
     }
 
-initRuntime :: Int -> Tracer IO Trace -> IO Runtime
-initRuntime portnum tracer =
+initRuntime :: HostPreference -> Int -> Tracer IO Trace -> IO Runtime
+initRuntime host portnum tracer =
     Runtime
-        <$> bindPortUDP (coerce portnum) "*4"
+        <$> bindPortUDP (coerce portnum) host
         <*> pure tracer
         <*> initCounters

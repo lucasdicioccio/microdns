@@ -8,6 +8,10 @@
 * Names in lookups compare case-insensitively with or without a trailing dot.
 * `POST /register/a` stores the address as given; it used to store it with its
   octets reversed (1.2.3.4 answered as 4.3.2.1). A `cabal test` suite covers it.
+* `--webBindAddress` and `--dnsBindAddress` (both commands) choose the address
+  the web API and the DNS socket bind to: a literal address such as
+  `127.0.0.1` or `::1`, or `*4`, `*6`, `*`. The default stays `*4` (every
+  IPv4 address), as before.
 
 ## 0.1.0.0 -- YYYY-mm-dd
 
