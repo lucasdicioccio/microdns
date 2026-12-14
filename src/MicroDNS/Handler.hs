@@ -20,6 +20,7 @@ import qualified Prometheus as Prometheus
 
 import MicroDNS.DAI
 import MicroDNS.Runtime
+import MicroDNS.Transport (transportLabel)
 
 newtype Apex = Apex {getApex :: ByteString}
     deriving (Show, Eq, Ord)
@@ -216,8 +217,8 @@ inZone :: Text -> Text -> Bool
 inZone apex n = apex == n || apex == "." || ("." <> apex) `Text.isSuffixOf` n
 
 handleQuestion :: Runtime -> AnswerLookup IO -> Handler
-handleQuestion rt lookup (Request _ DNS.DNSMessage{DNS.header = hdr, DNS.question = q}) = \respond -> do
-    Prometheus.incCounter $ cnt_messages $ counters rt
+handleQuestion rt lookup Request{requestTransport = transport, requestMessage = DNS.DNSMessage{DNS.header = hdr, DNS.question = q}} = \respond -> do
+    Prometheus.withLabel (cnt_messages $ counters rt) (transportLabel transport) Prometheus.incCounter
     answers <- traverse countingLookup q
     let rrs = concatMap answerRecords answers
     Prometheus.incCounter $ cnt_responses $ counters rt

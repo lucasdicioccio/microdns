@@ -1,5 +1,21 @@
 # Revision history for microdns
 
+## Unreleased
+
+* DNS over TCP: microdns listens on TCP on the DNS port as well as UDP, with
+  the two-byte length framing of RFC 1035/7766, several messages per
+  connection, an idle timeout (`--dnsTcpIdleTimeout`, 10 seconds) and a cap on
+  open connections (`--dnsTcpMaxConnections`, 64).
+* UDP answers larger than the query allows (512 bytes, or the EDNS size up to
+  1232) are truncated with the TC bit set, so clients retry over TCP. Answers
+  to EDNS queries carry an OPT record.
+* `--dnsBindAddress` defaults to `*`: every IPv4 and every IPv6 address (IPv6
+  is skipped when the host has none). It used to be `*4`; pass `*4` to keep
+  IPv4 only. The web API's default stays `*4`.
+* Metrics: `udp_packets` becomes `dns_packets` and, like `dns_messages`, has a
+  `transport` label (`udp`, `tcp`). New: `dns_truncated`,
+  `dns_tcp_connections{outcome}` and `dns_tcp_open_connections`.
+
 ## 0.3.0.0 -- 2026-12-13
 
 * Wildcard records (RFC 4592): a leftmost `*` label is accepted in zone files

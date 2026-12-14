@@ -33,6 +33,7 @@ executable microdns
                  , MicroDNS.Runtime
                  , MicroDNS.Server
                  , MicroDNS.MicroZone
+                 , MicroDNS.Transport
 
     -- LANGUAGE extensions used by modules in this package.
     -- other-extensions:
@@ -68,8 +69,11 @@ test-suite microdns-test
     type:             exitcode-stdio-1.0
     main-is:          Spec.hs
     other-modules:    MicroDNS.IPAddress
+                    , MicroDNS.Transport
     build-depends:
         base >= 4.19.1 && < 5,
+        bytestring >= 0.12.1 && < 0.13,
+        dns >= 4.2.0 && < 4.3,
         text >= 2.1.1 && < 2.2,
         iproute >= 1.7.12 && < 1.8,
         ip >= 1.7.8 && < 1.8

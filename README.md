@@ -45,8 +45,9 @@ it's probably enough.
 The implementation of `microDNS` ressembles roughly the modern HTTP server: a
 server API (`MicroDNS.DAI`) much like
 [WAI](https://hackage.haskell.org/package/wai) separates servers from handlers.
-A single-threaded reference implementation (`MicroDNS.Server`) serving DNS over
-UDP is provided. There are helpers (`MicroDNS.Handler`) to implement
+A reference implementation (`MicroDNS.Server`) serves DNS over UDP (one
+datagram at a time) and over TCP (a thread per connection), with the same
+handler. There are helpers (`MicroDNS.Handler`) to implement
 applications based on lookup-functions so that you merely have to provide an
 `IO [DNS.ResourceRecord]`.  Finally, a `MicoDNS.MicroZone` defines a zone-like
 parser and `MicroDNS.DynamicRegistration` provides an HTTP(s)
@@ -54,7 +55,13 @@ configuration-interface.
 
 ## How to run?
 
-Unless you have really good reasons not to do so, run microdns on UDP port 53.
+Unless you have really good reasons not to do so, run microdns on port 53.
+It answers on UDP and on TCP on that port, on every IPv4 and IPv6 address by
+default (`--dnsBindAddress` narrows it). A UDP answer too large for the query
+(512 bytes, or the EDNS size up to 1232) is sent truncated with the TC bit set,
+and the client retries over TCP. TCP connections close after
+`--dnsTcpIdleTimeout` seconds without a message (10 by default), and at most
+`--dnsTcpMaxConnections` (64 by default) are open at once.
 You also need to listen on a TCP port of your choice for configuration
 requests. We strongly recommend to use TLS to protect API-calls as the current
 code is sensitive to replay attacks.
@@ -222,7 +229,6 @@ kitchen-sink serve --srcDir website/src --outDir website/www --servMode DEV --ht
   - only expose known records in debug mode
 - server/handler
   - switch DNS lib to `dnsext`
-  - listen on TCP socket
   - rate limiter
   - onException handler
 - runtime/app
