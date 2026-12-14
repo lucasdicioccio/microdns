@@ -39,7 +39,9 @@ data Params
     = Plain
         { dnsPort :: Int <?> "DNS port number"
         , dnsApex :: Text <?> "delegated DNS apex"
-        , dnsBindAddress :: Maybe Text <?> "address the DNS socket binds to (default: *4, every IPv4 address)"
+        , dnsBindAddress :: Maybe Text <?> "address the DNS sockets (UDP and TCP) bind to (default: *, every IPv4 and IPv6 address)"
+        , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10)"
+        , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64)"
         , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
@@ -48,7 +50,9 @@ data Params
     | Tls
         { dnsPort :: Int <?> "DNS port number"
         , dnsApex :: Text <?> "delegated DNS apex"
-        , dnsBindAddress :: Maybe Text <?> "address the DNS socket binds to (default: *4, every IPv4 address)"
+        , dnsBindAddress :: Maybe Text <?> "address the DNS sockets (UDP and TCP) bind to (default: *, every IPv4 and IPv6 address)"
+        , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10)"
+        , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64)"
         , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
@@ -74,7 +78,7 @@ main = do
                     (statusPage <> versionsSection [("prodapi-core", Paths_prodapi_core.version), ("prodapi-web", Paths_prodapi_web.version)])
                     (serveApi appRuntime)
                     (Proxy @Api)
-    dnsrt <- MicroDNS.initRuntime (bindHost $ dnsBindAddress args) (coerce $ dnsPort args) tracePrint
+    dnsrt <- MicroDNS.initRuntime (bindHost "*" $ dnsBindAddress args) (coerce $ dnsPort args) (tcpSettings args) tracePrint
     (apexes, configRRs) <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
     _ <- traverse print configRRs
     let combinedRRs = DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime) <> pure configRRs
@@ -99,15 +103,25 @@ main = do
 
     webSettings :: Params -> Warp.Settings
     webSettings params =
-        Warp.setHost (bindHost $ webBindAddress params) $
+        Warp.setHost (bindHost "*4" $ webBindAddress params) $
             Warp.setPort (coerce $ webPort params) $
                 Warp.defaultSettings
 
     -- An address flag as a warp/streaming-commons HostPreference: a literal
-    -- address (127.0.0.1, ::1) or a wildcard (*4, *6, *). Absent means *4,
-    -- every IPv4 address, which is what microdns always did.
-    bindHost :: Maybe Text <?> help -> Warp.HostPreference
-    bindHost = fromString . Text.unpack . fromMaybe "*4" . unHelpful
+    -- address (127.0.0.1, ::1) or a wildcard (*4, *6, *). Absent means the
+    -- given default: *4 (every IPv4 address) for the web API, as microdns
+    -- always did, and * (every IPv4 and IPv6 address) for DNS.
+    bindHost :: Text -> Maybe Text <?> help -> Warp.HostPreference
+    bindHost def = fromString . Text.unpack . fromMaybe def . unHelpful
+
+    tcpSettings :: Params -> MicroDNS.TcpSettings
+    tcpSettings params =
+        MicroDNS.TcpSettings
+            { MicroDNS.tcpIdleTimeout =
+                maybe (MicroDNS.tcpIdleTimeout MicroDNS.defaultTcpSettings) (* 1000000) $ unHelpful $ dnsTcpIdleTimeout params
+            , MicroDNS.tcpMaxConnections =
+                fromMaybe (MicroDNS.tcpMaxConnections MicroDNS.defaultTcpSettings) $ unHelpful $ dnsTcpMaxConnections params
+            }
 
     apiStatus :: IO Text
     apiStatus = pure "ok"
