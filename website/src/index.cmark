@@ -14,6 +14,10 @@
 
 # microdns
 
+microdns's development is sponsored by
+[Koli SAS](https://www.getkoli.co/) and [Buckette](https://www.buckette.co/)
+(see [Sponsors](/sponsors.html)).
+
 *microdns, because small services can also create large outages.*
 
 A minimalist authoritative DNS server. It serves fixed records from a small

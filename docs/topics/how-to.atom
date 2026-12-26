@@ -21,9 +21,13 @@ cabal run -- microdns plain \
 &lt;ul&gt;
 &lt;li&gt;&lt;code&gt;--dnsPort&lt;/code&gt;: the UDP port answering DNS queries.
 &lt;/li&gt;
+&lt;li&gt;&lt;code&gt;--dnsBindAddress&lt;/code&gt; (optional): the address the DNS socket binds to.
+&lt;/li&gt;
 &lt;li&gt;&lt;code&gt;--dnsApex&lt;/code&gt;: the delegated DNS apex.
 &lt;/li&gt;
 &lt;li&gt;&lt;code&gt;--webPort&lt;/code&gt;: the TCP port of the configuration API.
+&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;--webBindAddress&lt;/code&gt; (optional): the address the configuration API binds to.
 &lt;/li&gt;
 &lt;li&gt;&lt;code&gt;--webHmacSecretFile&lt;/code&gt;: the file holding the shared secret that
 authenticates &lt;a href="/microdns/dynamic-registration.html"&gt;dynamic registrations&lt;/a&gt;.
@@ -32,6 +36,10 @@ authenticates &lt;a href="/microdns/dynamic-registration.html"&gt;dynamic regist
 records.
 &lt;/li&gt;
 &lt;/ul&gt;
+&lt;p&gt;Both bind addresses default to &lt;code&gt;*4&lt;/code&gt;, every IPv4 address (&lt;code&gt;0.0.0.0&lt;/code&gt;). They
+take a literal address (&lt;code&gt;127.0.0.1&lt;/code&gt;, &lt;code&gt;::1&lt;/code&gt;) or a wildcard (&lt;code&gt;*4&lt;/code&gt;, &lt;code&gt;*6&lt;/code&gt; for
+every IPv6 address, &lt;code&gt;*&lt;/code&gt; for either). &lt;code&gt;--webBindAddress 127.0.0.1&lt;/code&gt; keeps the
+configuration API off the network.&lt;/p&gt;
 &lt;p&gt;The &lt;code&gt;tls&lt;/code&gt; command takes the same options plus &lt;code&gt;--certFile&lt;/code&gt; and &lt;code&gt;--keyFile&lt;/code&gt;,
 and serves the configuration API over HTTPS.&lt;/p&gt;
 &lt;h3 id="running-it-for-real"&gt;Running it for real&lt;/h3&gt;
