@@ -7,7 +7,7 @@ Kitchen-Sink assembles them into a static site.
 
 - `src/` — the source: `kitchen-sink.json` (site config), the hand-written
   pages (`index.cmark`, `getting-started.cmark`, `dynamic-registration.cmark`,
-  `microzone-files.cmark`, `llms.txt`), the layout pages (`topics`,
+  `microzone-files.cmark`, `about.cmark`, `sponsors.cmark`, `llms.txt`), the layout pages (`topics`,
   `hashtags`, `glossary`) and the CSS/JS they reference.
 - `scripts/` — `publish.sh` produces the site for publication.
 - `www/` — the dev server's output directory (gitignored). The published
