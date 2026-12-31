@@ -13,9 +13,11 @@ import qualified Net.IPv4 as IPv4
 import qualified Network.DNS as DNS
 import System.Exit (exitFailure)
 
+import AuthorizationSpec (authorizationChecks)
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.Transport
 import MiddlewareSpec (middlewareChecks)
+import RegistrationSpec (registrationChecks)
 import ServerSpec (serverChecks)
 import SourcesSpec (sourcesChecks)
 
@@ -98,7 +100,9 @@ main = do
     middlewareOk <- runChecks "middleware" middlewareChecks
     serverOk <- runChecks "server" serverChecks
     sourcesOk <- runChecks "record source" sourcesChecks
-    unless (null failures && null transportFailures && middlewareOk && serverOk && sourcesOk) exitFailure
+    authorizationOk <- runChecks "authorization" authorizationChecks
+    registrationOk <- runChecks "registration" registrationChecks
+    unless (null failures && null transportFailures && middlewareOk && serverOk && sourcesOk && authorizationOk && registrationOk) exitFailure
   where
     runChecks :: String -> [(String, IO Bool)] -> IO Bool
     runChecks kind checks = do

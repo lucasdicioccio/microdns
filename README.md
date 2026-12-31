@@ -34,11 +34,11 @@ To date, `microDNS` serves fixed records from a file and everything else from
 memory. That is, you need to configure `microDNS` after it's started and will
 lose everything if it restarts. You add DNS records by calling an HTTP(s)-API.
 
-The HTTP(s)-API calls are validated using a shared-secret HMAC-256.  This
-mechanism is not very strong, so you should probably not use `microdns` while
-exposing the HTTP-configuration API on the Internet if your domain is a
-sensitive target. For tech-savvy individuals with low-profile blogs like mine,
-it's probably enough.
+The HTTP(s)-API calls are authorized by signed tokens (JWT), each saying which
+names and record types its bearer may set (see
+[Authentication](#authentication)). The shared-secret HMAC-256 of earlier
+versions still works when configured, but is deprecated: it is not very strong,
+so do not expose the HTTP-configuration API on the Internet with it.
 
 ## Design
 
@@ -152,13 +152,13 @@ address, even only `127.0.0.1`, `--dnsTcp` on every address fails with
 "Address already in use": pass `--dnsBindAddress` with the public address.
 
 You also need to listen on a TCP port of your choice for configuration
-requests. We strongly recommend to use TLS to protect API-calls as the current
-code is sensitive to replay attacks.
+requests. We strongly recommend to use TLS to protect API-calls: whoever sees a
+token can use it until it expires.
 
 Assuming you're running some Linux.
 
 IMHO, the best is to run chrooted with only enough privileges to do networking
-and read the certificate/HMAC-files.
+and read the certificate and public-key files.
 
 Say you've installed `microdns` in `/usr/local/bin`, you can grant the binary
 the right to listen on port 53 even for non-root users using Linux capabilities
@@ -199,23 +199,94 @@ anywhere else in the subzone is refused with a 400.
 Expose `TXT ${subzone}.${apex} ${value}` (mostly for ACME-challenge token).
 - `POST /register/txt/:subzone/:value?apex=:apex`
 
-### authentication
+List the registered records.
+- `GET /registrations`
 
-Some HMAC-256 protection using a shared-secret is here to provide a minimum of
-authentication (cf. `MicroDNS.DynamicRegistration.verifyHmac`).
+### Authentication
+
+Every route, `GET /registrations` included, wants a token in the request:
+
+```
+Authorization: Bearer ${token}
+```
+
+A token is a [JWT](https://datatracker.ietf.org/doc/html/rfc7519) signed with a
+private key that microdns never sees: the server only has the public keys, so
+nothing on it can make a token. Make a key pair, start microdns with the public
+keys and an audience (a name for this server, so that a token for another one is
+no use here), and mint tokens where the private key is:
+
+```console
+microdns keygen --privateKeyFile private.jwk --publicKeysFile public.jwks
+microdns plain --webTokenKeysFile public.jwks --webTokenAudience ns1.example.com ...
+microdns token --privateKeyFile private.jwk --audience ns1.example.com \
+  --validForSeconds 86400 \
+  --grant '{"apex":"example.com.","name":{"exact":"home"},"types":["A","AAAA"],"actions":["set"]}'
+```
+
+`--grant` can be repeated, and `--singleUse` makes a token that is accepted
+once. Then:
+
+```console
+curl -X POST -H "Authorization: Bearer $token" https://ns1.example.com:3333/register/a/home/192.0.2.7
+```
+
+A grant has these four fields and no other:
+
+- `apex`: the apex of the request (the `apex` parameter, or `--dnsApex`);
+- `name`: relative to the apex, `{"exact":"home"}` for that name only, or
+  `{"suffix":"dyn"}` for `dyn` and every name below it. `{"suffix":"@"}` is
+  every name of the apex. An exact name may start with `*`, a suffix covers the
+  wildcards below it;
+- `types`: some of `A`, `AAAA` and `TXT`;
+- `actions`: some of `set` (the `/register` routes), `list` (`/registrations`,
+  which only shows the records covered) and `delete` (reserved: no route
+  deletes yet).
+
+One grant has to cover the whole request. A registration replaces the records
+that its grant covers at that name, whatever their type, and leaves the others.
+With a token, a name is made of letters, digits, `-` and `_`.
+
+Any other tool can mint tokens: sign with EdDSA (Ed25519) or ES256 (P-256),
+nothing else is accepted, and set these claims:
+
+- `aud`, `exp` and `nbf`, all required;
+- `microdns_grants`: the list of grants;
+- `jti`, optional: the token is then accepted once. microdns remembers it in
+  memory until it expires, so a restart forgets it: keep such tokens short-lived.
+
+`--webTokenKeysFile` takes a JWK set, or one JWK. To change keys, have the old
+and the new one in the set for a while. microdns reads the file when it starts,
+and restarting it loses the registrations. A token cannot be revoked other than
+by removing its key.
+
+A refused request gets a 401 (invalid token) or a 403 (no credentials, or not
+covered by a grant) with one word saying why. The `dyn_auth` metric counts
+requests by `method` and `outcome` (`authorized`, `expired`, `bad-signature`,
+`not-covered`, `replayed`...). Tokens can be replayed by whoever sees them: use
+TLS.
+
+#### Moving from the HMAC
+
+The shared-secret HMAC is deprecated and will be removed in a later release. It
+opens every name of every apex to anyone who has the secret, never expires, and
+covers neither the value nor the record type. It is only accepted when
+microdns is given `--webHmacSecretFile`:
 
 `x-microdns-hmac: ${base16-encode(hmac(${secret_key},${apex}${subzone}))}`
 
-In present form, the implementation lacks nonces and only hashes the subzone.
-Which means queries that can be spied-on can be modified and replayed.  As a
-result, if you are using the Dynamic registration API over the Internet, TLS
-should be mandatory.
+The apex is the empty string when missing from the URL query params. That is,
+apex is not replaced with the one given on the command-line. For
+`GET /registrations`, the HMAC is that of the text `GET /registrations`.
 
-Note that apex is the empty string when missing from the URL query params.
-That is, apex is not replaced with the one given on the command-line.  Said
-another way, the secret key is the only command-line parameter that influences
-the hmac.
+To move:
 
+1. add `--webTokenKeysFile` and `--webTokenAudience` next to
+   `--webHmacSecretFile`: both kinds of clients are served;
+2. give each client a token with grants for its own names, in place of the
+   secret. A request with a bearer token is judged on the token alone, even
+   when it also has an HMAC;
+3. when `dyn_auth{method="hmac"}` no longer moves, remove `--webHmacSecretFile`.
 
 ## MicroZone Files
 
@@ -281,8 +352,8 @@ section. Names outside every zone get NOERROR with no answer.
 
 ```
 cabal update
-echo unsafe > secrect-web-hmac-file.txt
-cabal run -- microdns plain --dnsPort 5454 --dnsApex example.com. --webHmacSecretFile  secret-web-hmac-file.txt --webPort 3333  --zoneFile fixtures/example.mzone
+cabal run -- microdns keygen --privateKeyFile private.jwk --publicKeysFile public.jwks
+cabal run -- microdns plain --dnsPort 5454 --dnsApex example.com. --webTokenKeysFile public.jwks --webTokenAudience localhost --webPort 3333  --zoneFile fixtures/example.mzone
 ```
 
 then `dig +short @127.0.0.1 -p5354 example.com 1.2.3.4` .
@@ -314,8 +385,7 @@ kitchen-sink serve --srcDir website/src --outDir website/www --servMode DEV --ht
   - some validation of zone values
 - dynamic registration
   - support more record types
-  - actual nonces
-  - hmac-protect the txt-payloads as well
+  - remove the deprecated HMAC
   - only expose known records in debug mode
 - server/handler
   - switch DNS lib to `dnsext`

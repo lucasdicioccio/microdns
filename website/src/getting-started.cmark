@@ -42,10 +42,11 @@ microdns is a Haskell cabal project. From a checkout of
 
 ```sh
 cabal update
-echo unsafe > secret-web-hmac-file.txt
+cabal run -- microdns keygen \
+  --privateKeyFile private.jwk --publicKeysFile public.jwks
 cabal run -- microdns plain \
   --dnsPort 5354 --dnsApex example.com. \
-  --webPort 3333 --webHmacSecretFile secret-web-hmac-file.txt \
+  --webPort 3333 --webTokenKeysFile public.jwks --webTokenAudience localhost \
   --zoneFile fixtures/example.mzone
 ```
 
@@ -68,8 +69,12 @@ The options are:
 - `--dnsApex`: the delegated DNS apex.
 - `--webPort`: the TCP port of the configuration API.
 - `--webBindAddress` (optional): the address the configuration API binds to.
-- `--webHmacSecretFile`: the file holding the shared secret that
-  authenticates [dynamic registrations](/dynamic-registration.html).
+- `--webTokenKeysFile` and `--webTokenAudience`: the public keys, and the
+  audience, of the tokens that authorize
+  [dynamic registrations](/dynamic-registration.html). Without them every
+  registration is refused.
+- `--webHmacSecretFile` (optional, deprecated): the file holding the shared
+  secret of the older HMAC authentication.
 - `--zoneFile`: the [MicroZone file](/microzone-files.html) with the fixed
   records.
 
@@ -86,19 +91,15 @@ and serves the configuration API over HTTPS.
 
 Unless you have really good reasons not to, run microdns on UDP port 53. You
 also need to listen on a TCP port of your choice for configuration requests.
-Use TLS to protect the API calls: the current code is sensitive to replay
-attacks.
+Use TLS to protect the API calls: whoever sees a token can use it until it
+expires. Keep the private key that signs tokens off the server.
 
 A UDP answer too large for the query is sent truncated, and the client is
 expected to retry over TCP: that only works with `--dnsTcp`, so turn it on if
 you serve large answers.
 
-The HMAC mechanism is not very strong, so you should probably not expose the
-configuration API on the Internet if your domain is a sensitive target. For
-tech-savvy individuals with low-profile blogs, it is probably enough.
-
 Assuming some Linux, the best is to run chrooted, with only enough
-privileges to do networking and read the certificate and HMAC files.
+privileges to do networking and read the certificate and public-key files.
 
 Say `microdns` is installed in `/usr/local/bin`: you can grant the binary
 the right to listen on port 53 even for non-root users with Linux

@@ -22,12 +22,12 @@ microdns's development is sponsored by
 
 A minimalist authoritative DNS server. It serves fixed records from a small
 zone file and everything else from memory: you add records while it runs by
-calling an HTTP(S) API, authenticated with a shared-secret HMAC.
+calling an HTTP(S) API, authorized by signed tokens.
 
 ```sh
 cabal run -- microdns plain \
   --dnsPort 5354 --dnsApex example.com. \
-  --webPort 3333 --webHmacSecretFile secret-web-hmac-file.txt \
+  --webPort 3333 --webTokenKeysFile public.jwks --webTokenAudience localhost \
   --zoneFile fixtures/example.mzone
 dig +short @127.0.0.1 -p 5354 example.com
 ```
@@ -72,7 +72,7 @@ interface.
 - [**Getting started**](/getting-started.html): build it, run the example,
   and what to think about before running it on port 53.
 - [**Dynamic registration**](/dynamic-registration.html): the HTTP(S)
-  endpoints that add records, and the HMAC that protects them.
+  endpoints that add records, and the tokens that protect them.
 - [**MicroZone files**](/microzone-files.html): the zone-file format for the
   fixed records.
 - [**About**](/about.html): who makes microdns, and the sites around it.

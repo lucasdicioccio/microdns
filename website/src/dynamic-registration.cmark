@@ -14,7 +14,7 @@
 
 =base:topic.json
 {"topics":["reference"]
-,"keywords":["dynamic dns", "acme", "dns-01", "http api", "hmac", "authentication"]
+,"keywords":["dynamic dns", "acme", "dns-01", "http api", "jwt", "token", "hmac", "authentication"]
 }
 
 =base:social.json
@@ -25,7 +25,7 @@
 }
 
 =base:summary.cmark
-The HTTP(S) endpoints that add A, AAAA and TXT records to a running microdns, and the shared-secret HMAC that authenticates them.
+The HTTP(S) endpoints that add A, AAAA and TXT records to a running microdns, and the signed tokens that authorize them.
 
 =base:main-content.cmark
 
@@ -53,24 +53,95 @@ Expose `TXT ${subzone}.${apex} ${value}`, mostly for ACME-challenge tokens:
 
 - `POST /register/txt/:subzone/:value?apex=:apex`
 
+List the registered records:
+
+- `GET /registrations`
+
 ## Authentication
 
-An HMAC-256 with a shared secret provides a minimum of authentication (see
-`MicroDNS.DynamicRegistration.verifyHmac`). Requests carry the header:
+Every route, `GET /registrations` included, wants a token in the request:
 
 ```
-x-microdns-hmac: ${base16-encode(hmac(${secret_key},${apex}${subzone}))}
+Authorization: Bearer ${token}
 ```
 
-In its present form, the implementation lacks nonces and only hashes the
-apex and subzone. Queries that can be spied on can therefore be modified and
-replayed. As a result, if you use the dynamic-registration API over the
-Internet, TLS should be mandatory.
+A token is a [JWT](https://datatracker.ietf.org/doc/html/rfc7519) signed with a
+private key that microdns never sees: the server only has the public keys, so
+nothing on it can make a token. Make a key pair, start microdns with the public
+keys and an audience (a name for this server, so that a token for another one is
+no use here), and mint tokens where the private key is:
 
-Note that the apex is the empty string when missing from the URL query
-parameters: it is not replaced with the one given on the command line. Said
-another way, the secret key is the only command-line parameter that
-influences the HMAC.
+```console
+microdns keygen --privateKeyFile private.jwk --publicKeysFile public.jwks
+microdns plain --webTokenKeysFile public.jwks --webTokenAudience ns1.example.com ...
+microdns token --privateKeyFile private.jwk --audience ns1.example.com \
+  --validForSeconds 86400 \
+  --grant '{"apex":"example.com.","name":{"exact":"home"},"types":["A","AAAA"],"actions":["set"]}'
+```
+
+`--grant` can be repeated, and `--singleUse` makes a token that is accepted
+once. Then:
+
+```console
+curl -X POST -H "Authorization: Bearer $token" https://ns1.example.com:3333/register/a/home/192.0.2.7
+```
+
+A grant has these four fields and no other:
+
+- `apex`: the apex of the request (the `apex` parameter, or `--dnsApex`);
+- `name`: relative to the apex, `{"exact":"home"}` for that name only, or
+  `{"suffix":"dyn"}` for `dyn` and every name below it. `{"suffix":"@"}` is
+  every name of the apex. An exact name may start with `*`, a suffix covers the
+  wildcards below it;
+- `types`: some of `A`, `AAAA` and `TXT`;
+- `actions`: some of `set` (the `/register` routes), `list` (`/registrations`,
+  which only shows the records covered) and `delete` (reserved: no route
+  deletes yet).
+
+One grant has to cover the whole request. A registration replaces the records
+that its grant covers at that name, whatever their type, and leaves the others.
+With a token, a name is made of letters, digits, `-` and `_`.
+
+Any other tool can mint tokens: sign with EdDSA (Ed25519) or ES256 (P-256),
+nothing else is accepted, and set these claims:
+
+- `aud`, `exp` and `nbf`, all required;
+- `microdns_grants`: the list of grants;
+- `jti`, optional: the token is then accepted once. microdns remembers it in
+  memory until it expires, so a restart forgets it: keep such tokens short-lived.
+
+`--webTokenKeysFile` takes a JWK set, or one JWK. To change keys, have the old
+and the new one in the set for a while. microdns reads the file when it starts,
+and restarting it loses the registrations. A token cannot be revoked other than
+by removing its key.
+
+A refused request gets a 401 (invalid token) or a 403 (no credentials, or not
+covered by a grant) with one word saying why. The `dyn_auth` metric counts
+requests by `method` and `outcome` (`authorized`, `expired`, `bad-signature`,
+`not-covered`, `replayed`...). Tokens can be replayed by whoever sees them: use
+TLS.
+
+### Moving from the HMAC
+
+The shared-secret HMAC is deprecated and will be removed in a later release. It
+opens every name of every apex to anyone who has the secret, never expires, and
+covers neither the value nor the record type. It is only accepted when
+microdns is given `--webHmacSecretFile`:
+
+`x-microdns-hmac: ${base16-encode(hmac(${secret_key},${apex}${subzone}))}`
+
+The apex is the empty string when missing from the URL query params. That is,
+apex is not replaced with the one given on the command-line. For
+`GET /registrations`, the HMAC is that of the text `GET /registrations`.
+
+To move:
+
+1. add `--webTokenKeysFile` and `--webTokenAudience` next to
+   `--webHmacSecretFile`: both kinds of clients are served;
+2. give each client a token with grants for its own names, in place of the
+   secret. A request with a bearer token is judged on the token alone, even
+   when it also has an HMAC;
+3. when `dyn_auth{method="hmac"}` no longer moves, remove `--webHmacSecretFile`.
 
 =base:main-css.tramaj-json
 { "format": "css"
