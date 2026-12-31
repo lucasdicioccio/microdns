@@ -68,7 +68,10 @@ executable microdns
 test-suite microdns-test
     type:             exitcode-stdio-1.0
     main-is:          Spec.hs
-    other-modules:    MicroDNS.IPAddress
+    -- the executable itself, run by ServerSpec
+    build-tool-depends: microdns:microdns
+    other-modules:    ServerSpec
+                    , MicroDNS.IPAddress
                     , MicroDNS.Transport
     build-depends:
         base >= 4.19.1 && < 5,
@@ -76,7 +79,10 @@ test-suite microdns-test
         dns >= 4.2.0 && < 4.3,
         text >= 2.1.1 && < 2.2,
         iproute >= 1.7.12 && < 1.8,
-        ip >= 1.7.8 && < 1.8
+        ip >= 1.7.8 && < 1.8,
+        network >= 3.1.4 && < 3.2,
+        process >= 1.6 && < 1.7,
+        temporary >= 1.3 && < 1.4
     hs-source-dirs:   test
                     , src
     default-language: Haskell2010

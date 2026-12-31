@@ -2,13 +2,17 @@
 
 ## Unreleased
 
-* DNS over TCP: microdns listens on TCP on the DNS port as well as UDP, with
-  the two-byte length framing of RFC 1035/7766, several messages per
-  connection, an idle timeout (`--dnsTcpIdleTimeout`, 10 seconds) and a cap on
-  open connections (`--dnsTcpMaxConnections`, 64).
+* DNS over TCP, off by default: with `--dnsTcp` microdns listens on TCP on the
+  DNS port as well as UDP, with the two-byte length framing of RFC 1035/7766,
+  several messages per connection, an idle timeout (`--dnsTcpIdleTimeout`, 10
+  seconds) and a cap on open connections (`--dnsTcpMaxConnections`, 64).
+  Without `--dnsTcp` no TCP socket is opened for DNS, and microdns refuses to
+  start when given one of the two limits.
 * UDP answers larger than the query allows (512 bytes, or the EDNS size up to
-  1232) are truncated with the TC bit set, so clients retry over TCP. Answers
-  to EDNS queries carry an OPT record.
+  1232) are truncated with the TC bit set, so clients retry over TCP, which
+  only works with `--dnsTcp`. Answers to EDNS queries carry an OPT record.
+* A DNS socket that cannot be bound is reported with its address, port and
+  protocol, and a pointer to `--dnsBindAddress`.
 * `--dnsBindAddress` defaults to `*`: every IPv4 and every IPv6 address (IPv6
   is skipped when the host has none). It used to be `*4`; pass `*4` to keep
   IPv4 only. The web API's default stays `*4`.

@@ -61,7 +61,10 @@ answers `1.2.3.4`, the `A` record in
 The options are:
 
 - `--dnsPort`: the UDP port answering DNS queries.
-- `--dnsBindAddress` (optional): the address the DNS socket binds to.
+- `--dnsBindAddress` (optional): the address the DNS sockets bind to.
+- `--dnsTcp` (optional): also answer DNS over TCP, on the same port. Off by
+  default. `--dnsTcpIdleTimeout` (10 seconds) and `--dnsTcpMaxConnections`
+  (64) limit its connections, and are refused without it.
 - `--dnsApex`: the delegated DNS apex.
 - `--webPort`: the TCP port of the configuration API.
 - `--webBindAddress` (optional): the address the configuration API binds to.
@@ -70,9 +73,10 @@ The options are:
 - `--zoneFile`: the [MicroZone file](/microzone-files.html) with the fixed
   records.
 
-Both bind addresses default to `*4`, every IPv4 address (`0.0.0.0`). They
-take a literal address (`127.0.0.1`, `::1`) or a wildcard (`*4`, `*6` for
-every IPv6 address, `*` for either). `--webBindAddress 127.0.0.1` keeps the
+`--dnsBindAddress` defaults to `*`, every IPv4 and IPv6 address, and
+`--webBindAddress` to `*4`, every IPv4 address (`0.0.0.0`). They take a
+literal address (`127.0.0.1`, `::1`) or a wildcard (`*4`, `*6` for every IPv6
+address, `*` for both). `--webBindAddress 127.0.0.1` keeps the
 configuration API off the network.
 
 The `tls` command takes the same options plus `--certFile` and `--keyFile`,
@@ -84,6 +88,10 @@ Unless you have really good reasons not to, run microdns on UDP port 53. You
 also need to listen on a TCP port of your choice for configuration requests.
 Use TLS to protect the API calls: the current code is sensitive to replay
 attacks.
+
+A UDP answer too large for the query is sent truncated, and the client is
+expected to retry over TCP: that only works with `--dnsTcp`, so turn it on if
+you serve large answers.
 
 The HMAC mechanism is not very strong, so you should probably not expose the
 configuration API on the Internet if your domain is a sensitive target. For
