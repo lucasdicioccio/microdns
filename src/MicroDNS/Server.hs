@@ -10,11 +10,11 @@ module MicroDNS.Server (
 import Control.Concurrent (forkFinally, threadDelay)
 import Control.Concurrent.Async (mapConcurrently_)
 import Control.Concurrent.MVar (newMVar, withMVar)
-import Control.Exception (SomeException, try)
-import Control.Monad (forever, join, void, when)
+import Control.Exception (SomeException, evaluate, try)
+import Control.Monad (forever, join, unless, void, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
-import Data.IORef (atomicModifyIORef')
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Network.DNS as DNS
@@ -43,15 +43,10 @@ serveUDP rt handler skt =
     forever $ do
         (bs, addr) <- recvFrom skt (fromIntegral DNS.maxUdpSize)
         Prometheus.withLabel (cnt_packets $ counters rt) (transportLabel UDP) Prometheus.incCounter
-        handlePacket rt handler UDP addr bs reply
+        handlePacket rt handler UDP addr bs encode $ \resp -> void $ sendTo skt resp addr
   where
-    reply :: Request -> DNS.DNSMessage -> IO ()
-    reply req resp = do
-        let (truncated, bs) = fitResponse (udpPayloadLimit $ requestMessage req) resp
-        when truncated $ do
-            Prometheus.incCounter $ cnt_truncated $ counters rt
-            runTracer (tracer rt) $ ResponseTruncated req
-        void $ sendTo skt bs (requestAddr req)
+    encode :: Request -> DNS.DNSMessage -> (Bool, ByteString)
+    encode req = fitResponse (udpPayloadLimit $ requestMessage req)
 
 {- | Accepts DNS-over-TCP connections on a listening socket, each served in
 its own thread: messages framed by a two-byte length, answered in order,
@@ -101,10 +96,8 @@ serveTCP rt handler listening =
     serveConnection :: Socket -> SockAddr -> IO Text
     serveConnection conn addr = do
         sendLock <- newMVar ()
-        let reply :: Request -> DNS.DNSMessage -> IO ()
-            reply _ resp = do
-                let (_, bs) = fitResponse tcpPayloadLimit resp
-                withMVar sendLock $ \_ -> sendAll conn (frame bs)
+        let send :: ByteString -> IO ()
+            send resp = withMVar sendLock $ \_ -> sendAll conn (frame resp)
             loop :: IO Text
             loop = do
                 prefix <- readIdle 2
@@ -117,10 +110,13 @@ serveTCP rt handler listening =
                             Nothing -> pure "closed or idle within a frame"
                             Just bs -> do
                                 Prometheus.withLabel (cnt_packets $ counters rt) (transportLabel TCP) Prometheus.incCounter
-                                handlePacket rt handler TCP addr bs reply
+                                handlePacket rt handler TCP addr bs encode send
                                 loop
         loop
       where
+        encode :: Request -> DNS.DNSMessage -> (Bool, ByteString)
+        encode _ = fitResponse tcpPayloadLimit
+
         readIdle :: Int -> IO (Maybe ByteString)
         readIdle n = join <$> timeout (tcpIdleTimeout settings) (recvExactly conn n)
 
@@ -136,8 +132,13 @@ recvExactly conn = go []
             then pure Nothing
             else go (bs : acc) (n - ByteString.length bs)
 
-{- | Parses a packet and hands the query to the handler; a response goes
-through the transport's own send, with an OPT record if the query had one.
+{- | Parses a packet and hands the query to the handler; the response goes
+through the transport's own encoding (with an OPT record if the query had
+one) and send.
+
+Returns normally whatever the handler does: an exception it throws, or that hides in
+its response, is reported and the client gets SERVFAIL when it got nothing
+yet. Asynchronous exceptions go through.
 -}
 handlePacket ::
     Runtime ->
@@ -145,22 +146,43 @@ handlePacket ::
     Transport ->
     SockAddr ->
     ByteString ->
-    (Request -> DNS.DNSMessage -> IO ()) ->
+    (Request -> DNS.DNSMessage -> (Bool, ByteString)) ->
+    (ByteString -> IO ()) ->
     IO ()
-handlePacket rt handler transport addr bs send =
+handlePacket rt handler transport addr bs encode send =
     case parseDNS bs of
         Left err -> runTracer (tracer rt) $ ParsingError err
         Right q -> do
-            let req = Request addr transport q
-            runTracer (tracer rt) $ HandlingRequest req
-            handler req (reply req)
+            let req = newRequest addr transport q
+            settled <- newIORef False
+            result <- trySync $ handler req (reply req settled)
+            case result of
+                Right () -> pure ()
+                Left err -> do
+                    reportException rt req err
+                    done <- readIORef settled
+                    unless done $
+                        either (reportException rt req) pure
+                            =<< trySync (sendMessage req settled $ errorResponse DNS.ServFail req)
   where
-    reply :: Request -> Response -> IO ()
-    reply req rsp = do
-        runTracer (tracer rt) $ RequestHandled req rsp
+    reply :: Request -> IORef Bool -> Response -> IO ()
+    reply req settled rsp =
         case rsp of
-            RespondMessage resp -> send req (withEDNS (requestMessage req) resp)
-            Ignore _ -> pure ()
+            RespondMessage resp -> sendMessage req settled resp
+            Ignore _ -> writeIORef settled True
+            Decline -> sendMessage req settled $ errorResponse DNS.Refused req
+
+    -- encodes the whole message before sending any of it: encoding may throw
+    sendMessage :: Request -> IORef Bool -> DNS.DNSMessage -> IO ()
+    sendMessage req settled resp = do
+        let (truncated, encoded) = encode req $ withEDNS (requestMessage req) resp
+        _ <- evaluate encoded
+        writeIORef settled True
+        when truncated $ do
+            Prometheus.incCounter $ cnt_truncated $ counters rt
+            runTracer (tracer rt) $ ResponseTruncated req
+        sent <- try $ send encoded
+        either (runTracer (tracer rt) . ResponseNotSent req) pure sent
 
     parseDNS :: ByteString -> Either DNS.DNSError DNS.DNSMessage
     parseDNS raw = do

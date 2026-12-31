@@ -2,6 +2,7 @@ module MicroDNS (
     module MicroDNS.Runtime,
     module MicroDNS.Handler,
     module MicroDNS.DAI,
+    module MicroDNS.Middleware,
     module MicroDNS.Server,
     module MicroDNS.MicroZone,
     module MicroDNS.Transport,
@@ -10,6 +11,7 @@ module MicroDNS (
 import MicroDNS.DAI
 import MicroDNS.Handler
 import MicroDNS.MicroZone
+import MicroDNS.Middleware
 import MicroDNS.Runtime
 import MicroDNS.Server
 import MicroDNS.Transport

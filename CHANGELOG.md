@@ -19,6 +19,26 @@
 * Metrics: `udp_packets` becomes `dns_packets` and, like `dns_messages`, has a
   `transport` label (`udp`, `tcp`). New: `dns_truncated`,
   `dns_tcp_connections{outcome}` and `dns_tcp_open_connections`.
+* An exception while answering a query no longer stops microdns (over UDP it
+  ended the whole program) or closes the TCP connection: the query gets
+  SERVFAIL, and the exception is traced and counted in
+  `dns_handler_exceptions`. A UDP answer that cannot be sent is traced and does
+  not stop microdns either.
+* Metrics: `dns_ignores`, which stayed at zero, now counts ignored requests and
+  has a `reason` label.
+* `MicroDNS.DAI`, breaking: `Response` has a third constructor, `Decline`, for
+  a request that is for another handler (REFUSED when nobody takes it);
+  `Request` has a `requestVault` field, as in WAI, and is built with
+  `newRequest`. New: `requestQuestions`, `errorResponse`.
+* New `MicroDNS.Middleware`: combinators (`tryInOrder`, `routeZones`,
+  `forZone`, `forTypes`, `onlyWhen`) and middlewares (`catchExceptions`,
+  `traceRequests`, `countRequests`, `observe`, `rewriteResponse`). The README
+  says how to write one.
+* `MicroDNS.Handler`, breaking: `handleQuestion` no longer takes a `Runtime`
+  and no longer counts, `countRequests` does; the server no longer traces
+  requests, `traceRequests` does. The zone file and the dynamic registrations
+  are now two `withRecords` middlewares around `answerFromRecords`, with the
+  same answers as before.
 
 ## 0.3.0.0 -- 2026-12-13
 

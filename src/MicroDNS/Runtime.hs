@@ -3,7 +3,7 @@
 
 module MicroDNS.Runtime where
 
-import Control.Exception (bracketOnError, throwIO, try)
+import Control.Exception (SomeAsyncException, SomeException, bracketOnError, fromException, throwIO, try, tryJust)
 import Control.Monad (when)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, newIORef)
@@ -26,6 +26,8 @@ data Trace
     | Listening Transport SockAddr
     | BindSkipped Family IOException
     | ResponseTruncated Request
+    | HandlerFailed Request SomeException
+    | ResponseNotSent Request IOException
     | TcpConnectionRefused SockAddr
     | TcpConnectionClosed SockAddr Text
     | TcpAcceptFailed IOException
@@ -37,7 +39,8 @@ data Counters
     , cnt_messages :: Prometheus.Vector Text Prometheus.Counter
     , cnt_questions :: Prometheus.Vector (Text, Text) Prometheus.Counter
     , cnt_responses :: Prometheus.Counter
-    , cnt_ignores :: Prometheus.Counter
+    , cnt_ignores :: Prometheus.Vector Text Prometheus.Counter
+    , cnt_exceptions :: Prometheus.Counter
     , cnt_rrs :: Prometheus.Counter
     , cnt_truncated :: Prometheus.Counter
     , cnt_tcp_connections :: Prometheus.Vector Text Prometheus.Counter
@@ -65,7 +68,12 @@ initCounters =
         <*> Prometheus.register
             (Prometheus.counter (Prometheus.Info "dns_responses" "number of DNS responses"))
         <*> Prometheus.register
-            (Prometheus.counter (Prometheus.Info "dns_ignores" "number of DNS requests ignored"))
+            ( Prometheus.vector
+                "reason"
+                (Prometheus.counter (Prometheus.Info "dns_ignores" "number of DNS requests ignored"))
+            )
+        <*> Prometheus.register
+            (Prometheus.counter (Prometheus.Info "dns_handler_exceptions" "number of DNS requests whose handler threw an exception"))
         <*> Prometheus.register
             (Prometheus.counter (Prometheus.Info "dns_rrs" "number of DNS RRs"))
         <*> Prometheus.register
@@ -99,6 +107,21 @@ data Runtime = Runtime
     , tracer :: Tracer IO Trace
     , counters :: Counters
     }
+
+-- | Traces and counts an exception thrown by a handler.
+reportException :: Runtime -> Request -> SomeException -> IO ()
+reportException rt req err = do
+    Prometheus.incCounter $ cnt_exceptions $ counters rt
+    runTracer (tracer rt) $ HandlerFailed req err
+
+{- | Like 'try' for any exception but the asynchronous ones, which go through:
+they are meant for the thread, not for the action it runs.
+-}
+trySync :: IO a -> IO (Either SomeException a)
+trySync = tryJust $ \err ->
+    case fromException err :: Maybe SomeAsyncException of
+        Just _ -> Nothing
+        Nothing -> Just err
 
 {- | Binds a UDP socket on the port, and a TCP socket when given TCP settings,
 for each address the host preference names: @*@ binds every IPv4 and every

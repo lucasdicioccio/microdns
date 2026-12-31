@@ -20,6 +20,7 @@ module ServerSpec (
     askUDP,
     askTCP,
     withSocket,
+    askOnTCP,
 ) where
 
 import Control.Concurrent (threadDelay)
@@ -81,6 +82,20 @@ serverChecks =
                 overTCP <- askTCP other port "example.com." DNS.A
                 pure $ answers 1 overUDP && answers 1 overTCP
         )
+    ,
+        ( "an answer that throws while it is encoded gets SERVFAIL, and microdns goes on over UDP and TCP"
+        , do
+            port <- freePort
+            webPort <- freePort
+            -- a name with an empty label cannot be encoded
+            withMicrodnsZone ["A example.com. 1.2.3.4", "CNAME broken.example.com. a..example.com."] webPort port ["--dnsTcp"] $ \mdns -> do
+                before <- untilAnswer mdns (askUDP loopback port "example.com." DNS.A)
+                brokenUDP <- askUDP loopback port "broken.example.com." DNS.A
+                afterUDP <- askUDP loopback port "example.com." DNS.A
+                brokenTCP <- askTCP loopback port "broken.example.com." DNS.A
+                afterTCP <- askTCP loopback port "example.com." DNS.A
+                pure $ all (answers 1) [before, afterUDP, afterTCP] && all servfail [brokenUDP, brokenTCP]
+        )
     , ("--dnsTcpIdleTimeout without --dnsTcp is refused", refusedWithoutTcp ["--dnsTcpIdleTimeout", "5"])
     , ("--dnsTcpMaxConnections without --dnsTcp is refused", refusedWithoutTcp ["--dnsTcpMaxConnections", "5"])
     ]
@@ -90,6 +105,9 @@ serverChecks =
 
     answers :: Int -> Maybe DNS.DNSMessage -> Bool
     answers n = maybe False ((== n) . length . DNS.answer)
+
+    servfail :: Maybe DNS.DNSMessage -> Bool
+    servfail = maybe False ((== DNS.ServFail) . DNS.rcode . DNS.flags . DNS.header)
 
     truncated :: DNS.DNSMessage -> Bool
     truncated = DNS.trunCation . DNS.flags . DNS.header
@@ -211,9 +229,14 @@ askUDP host port name qtype = asking Datagram $ \skt -> do
 askTCP :: Ask
 askTCP host port name qtype = asking Stream $ \skt -> do
     connect skt $ SockAddrInet port host
-    sendAll skt $ frame $ query name qtype
-    prefix <- exactly skt 2
-    maybe (ioError $ userError "no length") (exactly skt) $ frameLength prefix
+    askOnTCP skt name qtype
+
+-- | Sends a query on an open connection and reads one framed answer.
+askOnTCP :: Socket -> DNS.Domain -> DNS.TYPE -> IO ByteString
+askOnTCP skt0 name qtype = do
+    sendAll skt0 $ frame $ query name qtype
+    prefix <- exactly skt0 2
+    maybe (ioError $ userError "no length") (exactly skt0) $ frameLength prefix
   where
     exactly :: Socket -> Int -> IO ByteString
     exactly _ 0 = pure ""

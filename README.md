@@ -49,9 +49,85 @@ A reference implementation (`MicroDNS.Server`) serves DNS over UDP (one
 datagram at a time) and optionally over TCP (a thread per connection), with the
 same handler. There are helpers (`MicroDNS.Handler`) to implement
 applications based on lookup-functions so that you merely have to provide an
-`IO [DNS.ResourceRecord]`.  Finally, a `MicoDNS.MicroZone` defines a zone-like
+`IO [DNS.ResourceRecord]`, and combinators and middlewares
+(`MicroDNS.Middleware`) to put handlers together.  Finally, a `MicoDNS.MicroZone` defines a zone-like
 parser and `MicroDNS.DynamicRegistration` provides an HTTP(s)
 configuration-interface.
+
+### Writing a middleware
+
+As in WAI, a handler gives its response to a continuation, and a middleware
+wraps a handler:
+
+```haskell
+type Handler = Request -> (Response -> IO ()) -> IO ()
+type Middleware = Handler -> Handler
+```
+
+A response is one of:
+
+- `RespondMessage message`: send this message;
+- `Ignore reason`: send nothing. The reason labels the `dns_ignores` counter,
+  so use a fixed text, never something taken from the request;
+- `Decline`: not mine, ask the next handler. The server answers REFUSED when
+  nobody takes the request.
+
+So a middleware can answer by itself, change the request, or look at the
+response on its way out. This one drops `ANY` queries, and this handler
+answers the TXT queries of one sub-zone, before the usual records:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+
+import MicroDNS
+import qualified Network.DNS as DNS
+
+dropAny :: Middleware
+dropAny handler req respond
+    | any ((== DNS.ANY) . DNS.qtype) (requestQuestions req) = respond (Ignore "any-query")
+    | otherwise = handler req respond
+
+app :: Runtime -> IO [DNS.ResourceRecord] -> IO [DNS.ResourceRecord] -> Handler
+app rt challenges records =
+    traceRequests (tracer rt)
+        . countRequests (counters rt)
+        . catchExceptions (reportException rt)
+        . dropAny
+        $ tryInOrder
+            [ forZone acme . forTypes [DNS.TXT] . withRecords challenges $ answerFromRecords [acme]
+            , withRecords records $ answerFromRecords [apexify "example.com."]
+            ]
+  where
+    acme = apexify "acme.example.com."
+```
+
+`MicroDNS.Middleware` has the parts:
+
+- `tryInOrder` asks handlers in turn until one does not decline;
+- `routeZones` picks the handler of the closest zone; `forZone`, `forTypes` and
+  `onlyWhen` make a handler decline everything else;
+- `catchExceptions` answers SERVFAIL when a handler throws; `traceRequests` and
+  `countRequests` do the logs and the metrics; `observe` and `rewriteResponse`
+  are hooks for your own.
+
+Good to know:
+
+- Middlewares composed with `.` run from the first to the last on a request,
+  and from the last to the first on its response. Keep `countRequests` outside
+  what ignores or fails, so that it sees those too.
+- Respond once, before returning. Requests over UDP are handled one at a time,
+  so a slow handler delays the others.
+- The server outlives a handler that throws, with or without
+  `catchExceptions`. If you catch exceptions yourself, let the asynchronous
+  ones through (`trySync` does): timeouts and shutdown need them.
+- To hand something to the handlers inside, put it in the request's
+  `requestVault`, a [vault](https://hackage.haskell.org/package/vault) as in
+  WAI. State that outlives a request belongs in an `IORef` or the like, made
+  before the middleware.
+- Two sources of records for the same zone are two `withRecords` around one
+  `answerFromRecords`, as the zone file and the dynamic registrations are. Two
+  handlers in `tryInOrder` would not follow a CNAME from one source to the
+  other, and the first would answer NXDOMAIN for the names of the second.
 
 ## How to run?
 
@@ -244,7 +320,6 @@ kitchen-sink serve --srcDir website/src --outDir website/www --servMode DEV --ht
 - server/handler
   - switch DNS lib to `dnsext`
   - rate limiter
-  - onException handler
 - runtime/app
   - optionally count zones (unbounded storage required)
   - optionally expose a "self SRV record"

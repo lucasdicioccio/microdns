@@ -15,6 +15,7 @@ import System.Exit (exitFailure)
 
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.Transport
+import MiddlewareSpec (middlewareChecks)
 import ServerSpec (serverChecks)
 import SourcesSpec (sourcesChecks)
 
@@ -94,9 +95,10 @@ main = do
     let transportFailures = [name | (name, ok) <- transportChecks, not ok]
     mapM_ (\name -> putStrLn $ "FAIL: " <> name) transportFailures
     putStrLn $ "OK: " <> show (length transportChecks - length transportFailures) <> "/" <> show (length transportChecks) <> " transport checks"
+    middlewareOk <- runChecks "middleware" middlewareChecks
     serverOk <- runChecks "server" serverChecks
     sourcesOk <- runChecks "record source" sourcesChecks
-    unless (null failures && null transportFailures && serverOk && sourcesOk) exitFailure
+    unless (null failures && null transportFailures && middlewareOk && serverOk && sourcesOk) exitFailure
   where
     runChecks :: String -> [(String, IO Bool)] -> IO Bool
     runChecks kind checks = do
