@@ -46,8 +46,8 @@ The implementation of `microDNS` ressembles roughly the modern HTTP server: a
 server API (`MicroDNS.DAI`) much like
 [WAI](https://hackage.haskell.org/package/wai) separates servers from handlers.
 A reference implementation (`MicroDNS.Server`) serves DNS over UDP (one
-datagram at a time) and over TCP (a thread per connection), with the same
-handler. There are helpers (`MicroDNS.Handler`) to implement
+datagram at a time) and optionally over TCP (a thread per connection), with the
+same handler. There are helpers (`MicroDNS.Handler`) to implement
 applications based on lookup-functions so that you merely have to provide an
 `IO [DNS.ResourceRecord]`.  Finally, a `MicoDNS.MicroZone` defines a zone-like
 parser and `MicroDNS.DynamicRegistration` provides an HTTP(s)
@@ -56,12 +56,25 @@ configuration-interface.
 ## How to run?
 
 Unless you have really good reasons not to do so, run microdns on port 53.
-It answers on UDP and on TCP on that port, on every IPv4 and IPv6 address by
-default (`--dnsBindAddress` narrows it). A UDP answer too large for the query
-(512 bytes, or the EDNS size up to 1232) is sent truncated with the TC bit set,
-and the client retries over TCP. TCP connections close after
+It answers over UDP on that port, on every IPv4 and IPv6 address by default
+(`--dnsBindAddress` narrows it).
+
+DNS over TCP is off by default: pass `--dnsTcp` to also listen on TCP on the
+same port and addresses. TCP connections then close after
 `--dnsTcpIdleTimeout` seconds without a message (10 by default), and at most
-`--dnsTcpMaxConnections` (64 by default) are open at once.
+`--dnsTcpMaxConnections` (64 by default) are open at once; microdns refuses to
+start when given one of these two without `--dnsTcp`.
+
+A UDP answer too large for the query (512 bytes, or the EDNS size up to 1232)
+is sent truncated, with the TC bit set and no records, and the client is
+expected to retry over TCP. Without `--dnsTcp` that retry fails, so turn it on
+if you serve large answers (many or long TXT records). Some resolvers also
+send queries over TCP without trying UDP first.
+
+If another DNS server on the host already listens on TCP port 53 of any
+address, even only `127.0.0.1`, `--dnsTcp` on every address fails with
+"Address already in use": pass `--dnsBindAddress` with the public address.
+
 You also need to listen on a TCP port of your choice for configuration
 requests. We strongly recommend to use TLS to protect API-calls as the current
 code is sensitive to replay attacks.
@@ -198,10 +211,11 @@ cabal run -- microdns plain --dnsPort 5454 --dnsApex example.com. --webHmacSecre
 
 then `dig +short @127.0.0.1 -p5354 example.com 1.2.3.4` .
 
-Both sockets bind every IPv4 address (`0.0.0.0`) by default. `--webBindAddress`
-and `--dnsBindAddress` pick another address for the web API and the DNS
-socket: a literal (`127.0.0.1`, `::1`, a host's public address) or a wildcard
-(`*4` every IPv4 address, `*6` every IPv6 address, `*` either). For instance
+By default the web API binds every IPv4 address (`*4`) and DNS every IPv4 and
+IPv6 address (`*`). `--webBindAddress` and `--dnsBindAddress` pick another
+address for the web API and the DNS sockets: a literal (`127.0.0.1`, `::1`, a
+host's public address) or a wildcard (`*4` every IPv4 address, `*6` every IPv6
+address, `*` both). For instance
 `--webBindAddress 127.0.0.1` keeps the API off the network, and binding DNS
 on the public address avoids colliding with `systemd-resolved`'s stub on
 `127.0.0.53:53`.

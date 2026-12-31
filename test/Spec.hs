@@ -2,6 +2,7 @@
 
 module Main (main) where
 
+import Control.Exception (SomeException, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as ByteString
 import qualified Data.ByteString.Char8 as Char8
@@ -14,6 +15,7 @@ import System.Exit (exitFailure)
 
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.Transport
+import ServerSpec (serverChecks)
 
 {- | POST /register/a parses the address with 'IPv4.decode' then stores
 'ipv4ToIP' of it: the stored record must read back as the given address.
@@ -91,4 +93,14 @@ main = do
     let transportFailures = [name | (name, ok) <- transportChecks, not ok]
     mapM_ (\name -> putStrLn $ "FAIL: " <> name) transportFailures
     putStrLn $ "OK: " <> show (length transportChecks - length transportFailures) <> "/" <> show (length transportChecks) <> " transport checks"
-    unless (null failures && null transportFailures) exitFailure
+    serverResults <- traverse runCheck serverChecks
+    putStrLn $ "OK: " <> show (length $ filter id serverResults) <> "/" <> show (length serverResults) <> " server checks"
+    unless (null failures && null transportFailures && and serverResults) exitFailure
+  where
+    runCheck :: (String, IO Bool) -> IO Bool
+    runCheck (name, check) = do
+        result <- try check :: IO (Either SomeException Bool)
+        case result of
+            Right True -> pure True
+            Right False -> putStrLn ("FAIL: " <> name) >> pure False
+            Left err -> putStrLn ("FAIL: " <> name <> ": " <> show err) >> pure False

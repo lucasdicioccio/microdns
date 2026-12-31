@@ -3,16 +3,19 @@
 
 module MicroDNS.Runtime where
 
-import Control.Exception (IOException, bracketOnError, throwIO, try)
+import Control.Exception (bracketOnError, throwIO, try)
 import Control.Monad (when)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, newIORef)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Streaming.Network.Internal (HostPreference (..))
 import Data.Text (Text)
+import GHC.IO.Exception (IOException (..))
 import qualified Network.DNS as DNS
 import Network.Socket
 import Prod.Tracer
 import qualified Prometheus as Prometheus
+import System.IO.Error (modifyIOError)
 
 import MicroDNS.DAI
 
@@ -91,39 +94,46 @@ data Runtime = Runtime
     { dnsUdpSockets :: [Socket]
     , dnsTcpSockets :: [Socket]
     , tcpSettings :: TcpSettings
+    -- ^ unused when there is no TCP socket
     , tcpOpenConnections :: IORef Int
     , tracer :: Tracer IO Trace
     , counters :: Counters
     }
 
-{- | Binds a UDP and a TCP socket on the port for each address the host
-preference names: @*@ binds every IPv4 and every IPv6 address (IPv6 is
-skipped, with a trace, where the host has none), @*4@ and @!4@ every IPv4
-address, @*6@ and @!6@ every IPv6 address, a literal its first address.
+{- | Binds a UDP socket on the port, and a TCP socket when given TCP settings,
+for each address the host preference names: @*@ binds every IPv4 and every
+IPv6 address (IPv6 is skipped, with a trace, where the host has none), @*4@
+and @!4@ every IPv4 address, @*6@ and @!6@ every IPv6 address, a literal its
+first address. Without TCP settings no TCP socket is opened at all.
 -}
-initRuntime :: HostPreference -> Int -> TcpSettings -> Tracer IO Trace -> IO Runtime
-initRuntime host portnum settings tracer = do
-    (udps, tcps) <- unzip . concat <$> traverse bindBoth (addressesFor host)
-    Runtime udps tcps settings
+initRuntime :: HostPreference -> Int -> Maybe TcpSettings -> Tracer IO Trace -> IO Runtime
+initRuntime host portnum tcp tracer = do
+    (udps, tcps) <- unzip . concat <$> traverse bindAddress (addressesFor host)
+    Runtime udps (concat tcps) (fromMaybe defaultTcpSettings tcp)
         <$> newIORef 0
         <*> pure tracer
         <*> initCounters
   where
-    bindBoth :: (Maybe String, Family, Bool) -> IO [(Socket, Socket)]
-    bindBoth (name, family, optional) = do
+    bindAddress :: (Maybe String, Family, Bool) -> IO [(Socket, [Socket])]
+    bindAddress (name, family, optional) = do
         result <- try $ do
             addr <- resolve name family
-            bracketOnError (bindSocket addr Datagram) close $ \udp -> do
-                tcp <- bindSocket addr Stream
-                listen tcp 128
-                pure (udp, tcp)
+            bracketOnError (bindSocket addr UDP) close $ \udp -> do
+                tcps <- if isJust tcp then pure <$> listenTcp addr else pure []
+                pure (udp, tcps)
         case result of
-            Right (udp, tcp) -> do
-                traverse_ (\(t, s) -> runTracer tracer . Listening t =<< getSocketName s) [(UDP, udp), (TCP, tcp)]
-                pure [(udp, tcp)]
+            Right (udp, tcps) -> do
+                traverse_ (\(t, s) -> runTracer tracer . Listening t =<< getSocketName s) $ (UDP, udp) : map ((,) TCP) tcps
+                pure [(udp, tcps)]
             Left err
                 | optional -> runTracer tracer (BindSkipped family err) >> pure []
                 | otherwise -> throwIO err
+
+    listenTcp :: AddrInfo -> IO Socket
+    listenTcp addr =
+        bracketOnError (bindSocket addr TCP) close $ \skt -> do
+            naming TCP addr $ listen skt 128
+            pure skt
 
     resolve :: Maybe String -> Family -> IO AddrInfo
     resolve name family = do
@@ -133,13 +143,25 @@ initRuntime host portnum settings tracer = do
             (addr : _) -> pure addr
             [] -> ioError $ userError $ "no address to bind DNS to for " <> show host
 
-    bindSocket :: AddrInfo -> SocketType -> IO Socket
-    bindSocket addr typ =
-        bracketOnError (socket (addrFamily addr) typ defaultProtocol) close $ \skt -> do
+    bindSocket :: AddrInfo -> Transport -> IO Socket
+    bindSocket addr transport =
+        bracketOnError (socket (addrFamily addr) (socketTypeOf transport) defaultProtocol) close $ \skt -> do
             setSocketOption skt ReuseAddr 1
             when (addrFamily addr == AF_INET6) $ setSocketOption skt IPv6Only 1
-            bind skt (addrAddress addr)
+            naming transport addr $ bind skt (addrAddress addr)
             pure skt
+
+    socketTypeOf :: Transport -> SocketType
+    socketTypeOf UDP = Datagram
+    socketTypeOf TCP = Stream
+
+    -- a failure says which address, port and protocol, and what to do
+    naming :: Transport -> AddrInfo -> IO a -> IO a
+    naming transport addr = modifyIOError $ \err ->
+        err
+            { ioe_location = "cannot serve DNS over " <> show transport <> " on " <> show (addrAddress addr)
+            , ioe_description = ioe_description err <> "; --dnsBindAddress picks another address"
+            }
 
 -- | Names, families and whether failing to bind is fine, per host preference.
 addressesFor :: HostPreference -> [(Maybe String, Family, Bool)]

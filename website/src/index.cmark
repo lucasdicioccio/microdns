@@ -60,8 +60,8 @@ politely.
 The implementation resembles a modern HTTP server: a server API
 (`MicroDNS.DAI`), much like
 [WAI](https://hackage.haskell.org/package/wai), separates servers from
-handlers. A single-threaded reference implementation (`MicroDNS.Server`)
-serves DNS over UDP. Helpers (`MicroDNS.Handler`) implement applications
+handlers. A reference implementation (`MicroDNS.Server`) serves DNS over UDP,
+and optionally over TCP. Helpers (`MicroDNS.Handler`) implement applications
 based on lookup functions, so that you merely have to provide an
 `IO [DNS.ResourceRecord]`. Finally, `MicroDNS.MicroZone` defines a zone-like
 parser and `MicroDNS.DynamicRegistration` provides the HTTP(S) configuration

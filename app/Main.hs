@@ -9,7 +9,7 @@ module Main where
 
 import Control.Concurrent.Async
 import Data.Coerce (coerce)
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.String (fromString)
 import qualified Network.DNS as DNS
 
@@ -27,6 +27,7 @@ import qualified Paths_prodapi_web
 import qualified Prod.App as Prod
 import Prod.Status
 import Prod.Tracer (tracePrint)
+import System.Exit (die)
 import qualified Text.Megaparsec as Megaparsec
 
 import qualified MicroDNS
@@ -39,9 +40,10 @@ data Params
     = Plain
         { dnsPort :: Int <?> "DNS port number"
         , dnsApex :: Text <?> "delegated DNS apex"
-        , dnsBindAddress :: Maybe Text <?> "address the DNS sockets (UDP and TCP) bind to (default: *, every IPv4 and IPv6 address)"
-        , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10)"
-        , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64)"
+        , dnsBindAddress :: Maybe Text <?> "address the DNS sockets bind to (default: *, every IPv4 and IPv6 address)"
+        , dnsTcp :: Bool <?> "also serve DNS over TCP (default: UDP only)"
+        , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10; needs --dnsTcp)"
+        , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64; needs --dnsTcp)"
         , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
@@ -50,9 +52,10 @@ data Params
     | Tls
         { dnsPort :: Int <?> "DNS port number"
         , dnsApex :: Text <?> "delegated DNS apex"
-        , dnsBindAddress :: Maybe Text <?> "address the DNS sockets (UDP and TCP) bind to (default: *, every IPv4 and IPv6 address)"
-        , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10)"
-        , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64)"
+        , dnsBindAddress :: Maybe Text <?> "address the DNS sockets bind to (default: *, every IPv4 and IPv6 address)"
+        , dnsTcp :: Bool <?> "also serve DNS over TCP (default: UDP only)"
+        , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10; needs --dnsTcp)"
+        , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64; needs --dnsTcp)"
         , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
@@ -66,6 +69,7 @@ instance ParseRecord Params
 main :: IO ()
 main = do
     args <- getRecord "microdns"
+    tcp <- either die pure $ tcpSettings args
     -- app glueing
     healthRt <- (Prod.alwaysReadyRuntime tracePrint)
     init <- Prod.initialize healthRt
@@ -78,7 +82,7 @@ main = do
                     (statusPage <> versionsSection [("prodapi-core", Paths_prodapi_core.version), ("prodapi-web", Paths_prodapi_web.version)])
                     (serveApi appRuntime)
                     (Proxy @Api)
-    dnsrt <- MicroDNS.initRuntime (bindHost "*" $ dnsBindAddress args) (coerce $ dnsPort args) (tcpSettings args) tracePrint
+    dnsrt <- MicroDNS.initRuntime (bindHost "*" $ dnsBindAddress args) (coerce $ dnsPort args) tcp tracePrint
     (apexes, configRRs) <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
     _ <- traverse print configRRs
     let combinedRRs = DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime) <> pure configRRs
@@ -114,14 +118,23 @@ main = do
     bindHost :: Text -> Maybe Text <?> help -> Warp.HostPreference
     bindHost def = fromString . Text.unpack . fromMaybe def . unHelpful
 
-    tcpSettings :: Params -> MicroDNS.TcpSettings
-    tcpSettings params =
-        MicroDNS.TcpSettings
-            { MicroDNS.tcpIdleTimeout =
-                maybe (MicroDNS.tcpIdleTimeout MicroDNS.defaultTcpSettings) (* 1000000) $ unHelpful $ dnsTcpIdleTimeout params
-            , MicroDNS.tcpMaxConnections =
-                fromMaybe (MicroDNS.tcpMaxConnections MicroDNS.defaultTcpSettings) $ unHelpful $ dnsTcpMaxConnections params
-            }
+    -- Nothing without --dnsTcp: no TCP socket. The limits alone are refused
+    -- rather than ignored: whoever sets them expects TCP to be served.
+    tcpSettings :: Params -> Either String (Maybe MicroDNS.TcpSettings)
+    tcpSettings params
+        | unHelpful (dnsTcp params) =
+            Right $
+                Just
+                    MicroDNS.TcpSettings
+                        { MicroDNS.tcpIdleTimeout = maybe (MicroDNS.tcpIdleTimeout MicroDNS.defaultTcpSettings) (* 1000000) idleTimeout
+                        , MicroDNS.tcpMaxConnections = fromMaybe (MicroDNS.tcpMaxConnections MicroDNS.defaultTcpSettings) maxConnections
+                        }
+        | isJust idleTimeout || isJust maxConnections =
+            Left "microdns: --dnsTcpIdleTimeout and --dnsTcpMaxConnections need --dnsTcp, DNS over TCP is off without it"
+        | otherwise = Right Nothing
+      where
+        idleTimeout = unHelpful $ dnsTcpIdleTimeout params
+        maxConnections = unHelpful $ dnsTcpMaxConnections params
 
     apiStatus :: IO Text
     apiStatus = pure "ok"
