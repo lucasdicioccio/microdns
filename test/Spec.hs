@@ -16,6 +16,7 @@ import System.Exit (exitFailure)
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.Transport
 import ServerSpec (serverChecks)
+import SourcesSpec (sourcesChecks)
 
 {- | POST /register/a parses the address with 'IPv4.decode' then stores
 'ipv4ToIP' of it: the stored record must read back as the given address.
@@ -93,10 +94,16 @@ main = do
     let transportFailures = [name | (name, ok) <- transportChecks, not ok]
     mapM_ (\name -> putStrLn $ "FAIL: " <> name) transportFailures
     putStrLn $ "OK: " <> show (length transportChecks - length transportFailures) <> "/" <> show (length transportChecks) <> " transport checks"
-    serverResults <- traverse runCheck serverChecks
-    putStrLn $ "OK: " <> show (length $ filter id serverResults) <> "/" <> show (length serverResults) <> " server checks"
-    unless (null failures && null transportFailures && and serverResults) exitFailure
+    serverOk <- runChecks "server" serverChecks
+    sourcesOk <- runChecks "record source" sourcesChecks
+    unless (null failures && null transportFailures && serverOk && sourcesOk) exitFailure
   where
+    runChecks :: String -> [(String, IO Bool)] -> IO Bool
+    runChecks kind checks = do
+        results <- traverse runCheck checks
+        putStrLn $ "OK: " <> show (length $ filter id results) <> "/" <> show (length results) <> " " <> kind <> " checks"
+        pure $ and results
+
     runCheck :: (String, IO Bool) -> IO Bool
     runCheck (name, check) = do
         result <- try check :: IO (Either SomeException Bool)

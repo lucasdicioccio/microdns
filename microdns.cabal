@@ -71,11 +71,14 @@ test-suite microdns-test
     -- the executable itself, run by ServerSpec
     build-tool-depends: microdns:microdns
     other-modules:    ServerSpec
+                    , SourcesSpec
                     , MicroDNS.IPAddress
                     , MicroDNS.Transport
     build-depends:
         base >= 4.19.1 && < 5,
+        base16-bytestring >= 1.0.2 && < 1.1,
         bytestring >= 0.12.1 && < 0.13,
+        cryptohash-sha256 >= 0.11.102 && < 0.12,
         dns >= 4.2.0 && < 4.3,
         text >= 2.1.1 && < 2.2,
         iproute >= 1.7.12 && < 1.8,

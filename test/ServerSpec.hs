@@ -6,7 +6,21 @@ server holding the DNS port on 127.0.0.1 as BIND does on 127.0.0.1:53.
 Queries go to 127.0.0.2, which a socket on every address also serves (Linux
 answers on the whole of 127.0.0.0/8).
 -}
-module ServerSpec (serverChecks) where
+module ServerSpec (
+    serverChecks,
+
+    -- * running microdns
+    withMicrodnsZone,
+    freePort,
+
+    -- * asking it
+    loopback,
+    untilAnswer,
+    untilJust,
+    askUDP,
+    askTCP,
+    withSocket,
+) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, try)
@@ -71,8 +85,7 @@ serverChecks =
     , ("--dnsTcpMaxConnections without --dnsTcp is refused", refusedWithoutTcp ["--dnsTcpMaxConnections", "5"])
     ]
   where
-    loopback, other :: HostAddress
-    loopback = tupleToHostAddress (127, 0, 0, 1)
+    other :: HostAddress
     other = tupleToHostAddress (127, 0, 0, 2)
 
     answers :: Int -> Maybe DNS.DNSMessage -> Bool
@@ -90,6 +103,9 @@ serverChecks =
         port <- freePort
         (code, output) <- runToExit port flags
         pure $ failed code && "need --dnsTcp" `isInfixOf` output
+
+loopback :: HostAddress
+loopback = tupleToHostAddress (127, 0, 0, 1)
 
 {- | Holds a port on 127.0.0.1 over UDP and TCP. SO_REUSEADDR is set as BIND
 sets it: Linux lets a UDP wildcard socket next to it only when both have it.
@@ -125,14 +141,11 @@ accepts host port = succeeds $ withSocket Stream $ \skt -> connect skt $ SockAdd
 succeeds :: IO () -> IO Bool
 succeeds act = either (const False) (const True) <$> (try act :: IO (Either IOException ()))
 
--- | The command line for a DNS port, over a small zone in the directory.
-microdns :: FilePath -> PortNumber -> [String] -> IO CreateProcess
-microdns dir port flags = do
-    webPort <- freePort
+-- | The command line for a DNS port and a web port, over a zone file's lines.
+microdns :: FilePath -> [String] -> PortNumber -> PortNumber -> [String] -> IO CreateProcess
+microdns dir zone webPort port flags = do
     writeFile (dir <> "/secret") "unsafe"
-    writeFile (dir <> "/zone") $
-        unlines $
-            "A example.com. 1.2.3.4" : ["TXT big.example.com. \"" <> replicate 200 c <> "\"" | c <- "abcde"]
+    writeFile (dir <> "/zone") $ unlines zone
     pure $
         proc "microdns" $
             ["plain", "--dnsPort", show port, "--dnsApex", "example.com."]
@@ -140,18 +153,28 @@ microdns dir port flags = do
                 <> ["--webPort", show webPort, "--webBindAddress", "127.0.0.1"]
                 <> flags
 
+smallZone :: [String]
+smallZone = "A example.com. 1.2.3.4" : ["TXT big.example.com. \"" <> replicate 200 c <> "\"" | c <- "abcde"]
+
 withMicrodns :: PortNumber -> [String] -> (ProcessHandle -> IO a) -> IO a
-withMicrodns port flags act =
+withMicrodns port flags act = do
+    webPort <- freePort
+    withMicrodnsZone smallZone webPort port flags act
+
+-- | Runs microdns over a zone file's lines, on a web port and a DNS port.
+withMicrodnsZone :: [String] -> PortNumber -> PortNumber -> [String] -> (ProcessHandle -> IO a) -> IO a
+withMicrodnsZone zone webPort port flags act =
     withSystemTempDirectory "microdns-test" $ \dir ->
         withFile (dir <> "/log") WriteMode $ \logs -> do
-            cmd <- microdns dir port flags
+            cmd <- microdns dir zone webPort port flags
             withCreateProcess cmd{std_out = UseHandle logs, std_err = UseHandle logs} $ \_ _ _ -> act
 
 -- | Runs microdns, expected to stop by itself: its exit code and stderr.
 runToExit :: PortNumber -> [String] -> IO (Maybe ExitCode, String)
 runToExit port flags =
     withSystemTempDirectory "microdns-test" $ \dir -> do
-        cmd <- microdns dir port flags
+        webPort <- freePort
+        cmd <- microdns dir smallZone webPort port flags
         result <- timeout 10_000_000 $ readCreateProcessWithExitCode cmd ""
         pure $ case result of
             Nothing -> (Nothing, "")
@@ -159,7 +182,10 @@ runToExit port flags =
 
 -- | Asks again until microdns answers, stops, or fifty tries fail.
 untilAnswer :: ProcessHandle -> IO (Maybe DNS.DNSMessage) -> IO (Maybe DNS.DNSMessage)
-untilAnswer process ask = go (50 :: Int)
+untilAnswer = untilJust
+
+untilJust :: ProcessHandle -> IO (Maybe a) -> IO (Maybe a)
+untilJust process ask = go (50 :: Int)
   where
     go 0 = pure Nothing
     go n = do
