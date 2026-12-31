@@ -2,25 +2,19 @@
 
 module MicroDNS.Handler where
 
-import Control.Monad (forever, void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
-import Data.Coerce (coerce)
 import Data.List (nub, sortOn)
-import Data.Maybe (isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Ord (Down (..))
-import Data.Streaming.Network (bindPortUDP)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import qualified Data.Vault.Lazy as Vault
 import qualified Network.DNS as DNS
-import Network.Socket (SockAddr, Socket)
-import Prod.Tracer
-import qualified Prometheus as Prometheus
+import System.IO.Unsafe (unsafePerformIO)
 
 import MicroDNS.DAI
-import MicroDNS.Runtime
-import MicroDNS.Transport (transportLabel)
 
 newtype Apex = Apex {getApex :: ByteString}
     deriving (Show, Eq, Ord)
@@ -216,21 +210,14 @@ apexName = normalizeName . getApex
 inZone :: Text -> Text -> Bool
 inZone apex n = apex == n || apex == "." || ("." <> apex) `Text.isSuffixOf` n
 
-handleQuestion :: Runtime -> AnswerLookup IO -> Handler
-handleQuestion rt lookup Request{requestTransport = transport, requestMessage = DNS.DNSMessage{DNS.header = hdr, DNS.question = q}} = \respond -> do
-    Prometheus.withLabel (cnt_messages $ counters rt) (transportLabel transport) Prometheus.incCounter
-    answers <- traverse countingLookup q
-    let rrs = concatMap answerRecords answers
-    Prometheus.incCounter $ cnt_responses $ counters rt
-    Prometheus.addCounter (cnt_rrs $ counters rt) (fromIntegral $ length rrs)
+{- | Answers every question of a request with the lookup. The response code is
+the first question's.
+-}
+handleQuestion :: AnswerLookup IO -> Handler
+handleQuestion lookup req respond = do
+    answers <- traverse lookup $ requestQuestions req
     respond $ respondAnswers answers
   where
-    countingLookup :: AnswerLookup IO
-    countingLookup q = do
-        let fqdn = Text.decodeUtf8 $ DNS.qname q
-        let qtype = Text.pack $ show $ DNS.qtype q
-        Prometheus.withLabel (cnt_questions $ counters rt) (fqdn, qtype) Prometheus.incCounter
-        lookup q
     respondAnswers :: [Answer] -> Response
     respondAnswers answers =
         let defaultHeader = DNS.header DNS.defaultResponse
@@ -239,10 +226,36 @@ handleQuestion rt lookup Request{requestTransport = transport, requestMessage = 
                 DNS.defaultResponse
                     { DNS.header =
                         defaultHeader
-                            { DNS.identifier = DNS.identifier hdr
+                            { DNS.identifier = DNS.identifier $ DNS.header $ requestMessage req
                             , DNS.flags = (DNS.flags defaultHeader){DNS.rcode = rcode}
                             }
-                    , DNS.question = q
+                    , DNS.question = requestQuestions req
                     , DNS.answer = concatMap answerRecords answers
                     , DNS.authority = nub $ concatMap authorityRecords answers
                     }
+
+{- | A source of records, as a middleware: reads them once per request and adds
+them to the request, after those of the sources around it. It answers nothing
+itself. Two handlers with a source each, tried in order, would not do: a CNAME
+of one leads to a record of the other, a name of one hides a wildcard of the
+other, and a name is NXDOMAIN only when no source has it.
+-}
+withRecords :: IO [DNS.ResourceRecord] -> Middleware
+withRecords source handler req respond = do
+    records <- source
+    handler req{requestVault = Vault.insert recordsKey (requestRecords req <> records) (requestVault req)} respond
+
+-- | The records that the sources around a handler added to the request.
+requestRecords :: Request -> [DNS.ResourceRecord]
+requestRecords = fromMaybe [] . Vault.lookup recordsKey . requestVault
+
+recordsKey :: Vault.Key [DNS.ResourceRecord]
+recordsKey = unsafePerformIO Vault.newKey
+{-# NOINLINE recordsKey #-}
+
+{- | Answers as the authoritative server for the zone apexes, from the records
+of all the sources around it together (see 'answerQuestion').
+-}
+answerFromRecords :: [Apex] -> Handler
+answerFromRecords apexes req =
+    handleQuestion (pure . answerQuestion apexes (requestRecords req)) req

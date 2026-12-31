@@ -30,6 +30,7 @@ executable microdns
                  , MicroDNS.IPAddress
                  , MicroDNS.DAI
                  , MicroDNS.Handler
+                 , MicroDNS.Middleware
                  , MicroDNS.Runtime
                  , MicroDNS.Server
                  , MicroDNS.MicroZone
@@ -58,6 +59,7 @@ executable microdns
         prometheus-client >= 1.1.1 && < 1.2,
         servant >= 0.20.1 && < 0.21,
         servant-server >= 0.20 && < 0.21,
+        vault >= 0.3.2 && < 0.4,
         wai-extra >= 3.1.14 && < 3.2,
         warp >= 3.3.31 && < 3.4,
         warp-tls >= 3.4.5 && < 3.5
@@ -71,18 +73,32 @@ test-suite microdns-test
     -- the executable itself, run by ServerSpec
     build-tool-depends: microdns:microdns
     other-modules:    ServerSpec
+                    , SourcesSpec
+                    , MiddlewareSpec
+                    , MicroDNS.DAI
+                    , MicroDNS.Handler
                     , MicroDNS.IPAddress
+                    , MicroDNS.Middleware
+                    , MicroDNS.Runtime
+                    , MicroDNS.Server
                     , MicroDNS.Transport
     build-depends:
         base >= 4.19.1 && < 5,
+        async >= 2.2.5 && < 2.3,
+        base16-bytestring >= 1.0.2 && < 1.1,
         bytestring >= 0.12.1 && < 0.13,
+        cryptohash-sha256 >= 0.11.102 && < 0.12,
         dns >= 4.2.0 && < 4.3,
         text >= 2.1.1 && < 2.2,
         iproute >= 1.7.12 && < 1.8,
         ip >= 1.7.8 && < 1.8,
         network >= 3.1.4 && < 3.2,
         process >= 1.6 && < 1.7,
-        temporary >= 1.3 && < 1.4
+        prodapi-core >= 0.1.0 && < 0.2,
+        prometheus-client >= 1.1.1 && < 1.2,
+        streaming-commons >= 0.2.2 && < 0.3,
+        temporary >= 1.3 && < 1.4,
+        vault >= 0.3.2 && < 0.4
     hs-source-dirs:   test
                     , src
     default-language: Haskell2010

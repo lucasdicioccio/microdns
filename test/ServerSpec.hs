@@ -6,7 +6,22 @@ server holding the DNS port on 127.0.0.1 as BIND does on 127.0.0.1:53.
 Queries go to 127.0.0.2, which a socket on every address also serves (Linux
 answers on the whole of 127.0.0.0/8).
 -}
-module ServerSpec (serverChecks) where
+module ServerSpec (
+    serverChecks,
+
+    -- * running microdns
+    withMicrodnsZone,
+    freePort,
+
+    -- * asking it
+    loopback,
+    untilAnswer,
+    untilJust,
+    askUDP,
+    askTCP,
+    withSocket,
+    askOnTCP,
+) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, try)
@@ -67,16 +82,32 @@ serverChecks =
                 overTCP <- askTCP other port "example.com." DNS.A
                 pure $ answers 1 overUDP && answers 1 overTCP
         )
+    ,
+        ( "an answer that throws while it is encoded gets SERVFAIL, and microdns goes on over UDP and TCP"
+        , do
+            port <- freePort
+            webPort <- freePort
+            -- a name with an empty label cannot be encoded
+            withMicrodnsZone ["A example.com. 1.2.3.4", "CNAME broken.example.com. a..example.com."] webPort port ["--dnsTcp"] $ \mdns -> do
+                before <- untilAnswer mdns (askUDP loopback port "example.com." DNS.A)
+                brokenUDP <- askUDP loopback port "broken.example.com." DNS.A
+                afterUDP <- askUDP loopback port "example.com." DNS.A
+                brokenTCP <- askTCP loopback port "broken.example.com." DNS.A
+                afterTCP <- askTCP loopback port "example.com." DNS.A
+                pure $ all (answers 1) [before, afterUDP, afterTCP] && all servfail [brokenUDP, brokenTCP]
+        )
     , ("--dnsTcpIdleTimeout without --dnsTcp is refused", refusedWithoutTcp ["--dnsTcpIdleTimeout", "5"])
     , ("--dnsTcpMaxConnections without --dnsTcp is refused", refusedWithoutTcp ["--dnsTcpMaxConnections", "5"])
     ]
   where
-    loopback, other :: HostAddress
-    loopback = tupleToHostAddress (127, 0, 0, 1)
+    other :: HostAddress
     other = tupleToHostAddress (127, 0, 0, 2)
 
     answers :: Int -> Maybe DNS.DNSMessage -> Bool
     answers n = maybe False ((== n) . length . DNS.answer)
+
+    servfail :: Maybe DNS.DNSMessage -> Bool
+    servfail = maybe False ((== DNS.ServFail) . DNS.rcode . DNS.flags . DNS.header)
 
     truncated :: DNS.DNSMessage -> Bool
     truncated = DNS.trunCation . DNS.flags . DNS.header
@@ -90,6 +121,9 @@ serverChecks =
         port <- freePort
         (code, output) <- runToExit port flags
         pure $ failed code && "need --dnsTcp" `isInfixOf` output
+
+loopback :: HostAddress
+loopback = tupleToHostAddress (127, 0, 0, 1)
 
 {- | Holds a port on 127.0.0.1 over UDP and TCP. SO_REUSEADDR is set as BIND
 sets it: Linux lets a UDP wildcard socket next to it only when both have it.
@@ -125,14 +159,11 @@ accepts host port = succeeds $ withSocket Stream $ \skt -> connect skt $ SockAdd
 succeeds :: IO () -> IO Bool
 succeeds act = either (const False) (const True) <$> (try act :: IO (Either IOException ()))
 
--- | The command line for a DNS port, over a small zone in the directory.
-microdns :: FilePath -> PortNumber -> [String] -> IO CreateProcess
-microdns dir port flags = do
-    webPort <- freePort
+-- | The command line for a DNS port and a web port, over a zone file's lines.
+microdns :: FilePath -> [String] -> PortNumber -> PortNumber -> [String] -> IO CreateProcess
+microdns dir zone webPort port flags = do
     writeFile (dir <> "/secret") "unsafe"
-    writeFile (dir <> "/zone") $
-        unlines $
-            "A example.com. 1.2.3.4" : ["TXT big.example.com. \"" <> replicate 200 c <> "\"" | c <- "abcde"]
+    writeFile (dir <> "/zone") $ unlines zone
     pure $
         proc "microdns" $
             ["plain", "--dnsPort", show port, "--dnsApex", "example.com."]
@@ -140,18 +171,28 @@ microdns dir port flags = do
                 <> ["--webPort", show webPort, "--webBindAddress", "127.0.0.1"]
                 <> flags
 
+smallZone :: [String]
+smallZone = "A example.com. 1.2.3.4" : ["TXT big.example.com. \"" <> replicate 200 c <> "\"" | c <- "abcde"]
+
 withMicrodns :: PortNumber -> [String] -> (ProcessHandle -> IO a) -> IO a
-withMicrodns port flags act =
+withMicrodns port flags act = do
+    webPort <- freePort
+    withMicrodnsZone smallZone webPort port flags act
+
+-- | Runs microdns over a zone file's lines, on a web port and a DNS port.
+withMicrodnsZone :: [String] -> PortNumber -> PortNumber -> [String] -> (ProcessHandle -> IO a) -> IO a
+withMicrodnsZone zone webPort port flags act =
     withSystemTempDirectory "microdns-test" $ \dir ->
         withFile (dir <> "/log") WriteMode $ \logs -> do
-            cmd <- microdns dir port flags
+            cmd <- microdns dir zone webPort port flags
             withCreateProcess cmd{std_out = UseHandle logs, std_err = UseHandle logs} $ \_ _ _ -> act
 
 -- | Runs microdns, expected to stop by itself: its exit code and stderr.
 runToExit :: PortNumber -> [String] -> IO (Maybe ExitCode, String)
 runToExit port flags =
     withSystemTempDirectory "microdns-test" $ \dir -> do
-        cmd <- microdns dir port flags
+        webPort <- freePort
+        cmd <- microdns dir smallZone webPort port flags
         result <- timeout 10_000_000 $ readCreateProcessWithExitCode cmd ""
         pure $ case result of
             Nothing -> (Nothing, "")
@@ -159,7 +200,10 @@ runToExit port flags =
 
 -- | Asks again until microdns answers, stops, or fifty tries fail.
 untilAnswer :: ProcessHandle -> IO (Maybe DNS.DNSMessage) -> IO (Maybe DNS.DNSMessage)
-untilAnswer process ask = go (50 :: Int)
+untilAnswer = untilJust
+
+untilJust :: ProcessHandle -> IO (Maybe a) -> IO (Maybe a)
+untilJust process ask = go (50 :: Int)
   where
     go 0 = pure Nothing
     go n = do
@@ -185,9 +229,14 @@ askUDP host port name qtype = asking Datagram $ \skt -> do
 askTCP :: Ask
 askTCP host port name qtype = asking Stream $ \skt -> do
     connect skt $ SockAddrInet port host
-    sendAll skt $ frame $ query name qtype
-    prefix <- exactly skt 2
-    maybe (ioError $ userError "no length") (exactly skt) $ frameLength prefix
+    askOnTCP skt name qtype
+
+-- | Sends a query on an open connection and reads one framed answer.
+askOnTCP :: Socket -> DNS.Domain -> DNS.TYPE -> IO ByteString
+askOnTCP skt0 name qtype = do
+    sendAll skt0 $ frame $ query name qtype
+    prefix <- exactly skt0 2
+    maybe (ioError $ userError "no length") (exactly skt0) $ frameLength prefix
   where
     exactly :: Socket -> Int -> IO ByteString
     exactly _ 0 = pure ""

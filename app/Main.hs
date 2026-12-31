@@ -85,8 +85,15 @@ main = do
     dnsrt <- MicroDNS.initRuntime (bindHost "*" $ dnsBindAddress args) (coerce $ dnsPort args) tcp tracePrint
     (apexes, configRRs) <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
     _ <- traverse print configRRs
-    let combinedRRs = DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime) <> pure configRRs
-    let dnsapp = MicroDNS.handleQuestion dnsrt (MicroDNS.ioAnswer apexes combinedRRs)
+    let dynamicRecords = MicroDNS.withRecords $ DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime)
+    let zoneFileRecords = MicroDNS.withRecords $ pure configRRs
+    let dnsapp =
+            MicroDNS.traceRequests (MicroDNS.tracer dnsrt)
+                . MicroDNS.countRequests (MicroDNS.counters dnsrt)
+                . MicroDNS.catchExceptions (MicroDNS.reportException dnsrt)
+                . dynamicRecords
+                . zoneFileRecords
+                $ MicroDNS.answerFromRecords apexes
 
     let dns = MicroDNS.serve dnsrt dnsapp
     let web = runWebApp args webapp
