@@ -1,4 +1,4 @@
-microdns: a minimalist authoritative DNS server written in Haskell. It serves fixed records from a zone file and dynamic records registered over an HMAC-authenticated HTTP(S) API (dynamic DNS, ACME DNS-01 challenges).
+microdns: a minimalist authoritative DNS server written in Haskell. It serves fixed records from a zone file and dynamic records registered over a token-authorized HTTP(S) API (dynamic DNS, ACME DNS-01 challenges).
 
 Overview: https://lucasdicioccio.github.io/microdns/
 Getting started: https://lucasdicioccio.github.io/microdns/getting-started.html

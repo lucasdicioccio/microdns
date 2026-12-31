@@ -3,20 +3,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeOperators #-}
 
--- TODO:
--- turned HashedPart in some nonces to limit replay risks
 module MicroDNS.DynamicRegistration where
 
 import Control.Monad.IO.Class (liftIO)
-import qualified Crypto.Hash.SHA256 as HMAC256
-import Data.Aeson (FromJSON, ToJSON)
-import Data.ByteString (ByteString)
-import qualified Data.ByteString as ByteString
-import qualified Data.ByteString.Base16 as Base16
-import qualified Data.ByteString.Char8 as C8
+import Data.Aeson (ToJSON)
+import qualified Data.ByteString.Lazy as LByteString
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.IP as IP
-import qualified Data.List as List
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -32,8 +25,10 @@ import qualified Prometheus as Prometheus
 import Servant
 import Servant.Server
 
-import MicroDNS.Handler (Apex (..), apexFromText)
+import MicroDNS.Authorization
+import MicroDNS.Handler (Apex (..))
 import MicroDNS.IPAddress (ipv4ToIP)
+import MicroDNS.Token (RecordType (..))
 
 type Api =
     AutoRegisterApi
@@ -52,6 +47,7 @@ type AutoRegisterApi =
         :> QueryParam "apex" Text
         :> RemoteHost
         :> Header "x-forwarded-for" Text
+        :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] AutoRegistrationResult
 
@@ -62,6 +58,7 @@ type RegisterTextApi =
         :> Capture "dns-leaf" DNSLeafName
         :> Capture "token" Text
         :> QueryParam "apex" Text
+        :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] (DNSLeafName, Text)
 
@@ -72,6 +69,7 @@ type RegisterAApi =
         :> Capture "dns-leaf" DNSLeafName
         :> Capture "token" Text
         :> QueryParam "apex" Text
+        :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] (DNSLeafName, Text)
 
@@ -82,12 +80,14 @@ type RegisterAAAAApi =
         :> Capture "dns-leaf" DNSLeafName
         :> Capture "token" Text
         :> QueryParam "apex" Text
+        :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] (DNSLeafName, Text)
 
 type ListRegistrationsApi =
     Summary "list registrations"
         :> "registrations"
+        :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Get '[JSON] Registrations
 
@@ -102,11 +102,12 @@ data AutoRegistrationResult
 instance ToJSON AutoRegistrationResult
 
 data RegistrationFailedReason
-    = AuthError
+    = AuthError Method AuthError
     | ProxiedError
     | IPLookupError
     | IPParsingError
     | LeafNameError
+    | RecordTypeError
     deriving (Show)
 
 data Registrations
@@ -117,7 +118,7 @@ data Registrations
 instance ToJSON Registrations
 
 data Trace
-    = RegistrationSuccess DNS.ResourceRecord
+    = RegistrationSuccess Authority DNS.ResourceRecord
     | RegistrationFailed RegistrationFailedReason
     deriving (Show)
 
@@ -125,6 +126,7 @@ data Counters
     = Counters
     { cnt_registrations :: Prometheus.Vector Text Prometheus.Counter
     , cnt_records :: Prometheus.Gauge
+    , cnt_auth :: Prometheus.Vector (Text, Text) Prometheus.Counter
     }
 
 initCounters :: IO Counters
@@ -137,61 +139,31 @@ initCounters =
             )
         <*> Prometheus.register
             (Prometheus.gauge (Prometheus.Info "dyn_records" "number of DNS records"))
-
-type SharedSecret = ByteString
+        <*> Prometheus.register
+            ( Prometheus.vector
+                ("method", "outcome")
+                (Prometheus.counter (Prometheus.Info "dyn_auth" "number of registration API requests authorized, or refused and why"))
+            )
 
 data Runtime = Runtime
     { dnsApex :: Apex
-    , sharedHmacSecret :: SharedSecret
+    , authenticator :: Authenticator
     , counters :: Counters
     , rrs :: IORef [DNS.ResourceRecord]
     , tracer :: Tracer IO Trace
     , background :: BackgroundVal ()
     }
 
-initRuntime :: Tracer IO Trace -> SharedSecret -> Apex -> IO Runtime
-initRuntime tracer secret apex = do
+initRuntime :: Tracer IO Trace -> Authenticator -> Apex -> IO Runtime
+initRuntime tracer auth apex = do
     counters <- initCounters
     rrs <- newIORef []
     let updateCounters = Prometheus.setGauge (cnt_records counters) . fromIntegral . length =<< readIORef rrs
     bkg <- backgroundLoop Tracer.silent () updateCounters 5000000
-    pure $ Runtime apex secret counters rrs tracer bkg
+    pure $ Runtime apex auth counters rrs tracer bkg
 
 readRRs :: Runtime -> IO [DNS.ResourceRecord]
 readRRs = readIORef . rrs
-
-addRRa :: ActionAuthorized -> Runtime -> Apex -> DNSLeafName -> IP.IP -> IO DNS.ResourceRecord
-addRRa _ rt apex leaf val = do
-    atomicModifyIORef' (rrs rt) (\xs -> (insertRR newRecord xs, ()))
-    pure newRecord
-  where
-    fqdn :: ByteString
-    fqdn = mconcat [Text.encodeUtf8 leaf, ".", getApex apex]
-
-    newRecord :: DNS.ResourceRecord
-    newRecord = case val of
-        IP.IPv4 val -> DNS.ResourceRecord fqdn DNS.A DNS.classIN 300 $ DNS.RD_A val
-        IP.IPv6 val -> DNS.ResourceRecord fqdn DNS.AAAA DNS.classIN 300 $ DNS.RD_AAAA val
-
-insertRR :: DNS.ResourceRecord -> [DNS.ResourceRecord] -> [DNS.ResourceRecord]
-insertRR x xs = x : List.filter (otherFqdn x) xs
-
-otherFqdn :: DNS.ResourceRecord -> DNS.ResourceRecord -> Bool
-otherFqdn
-    (DNS.ResourceRecord qdn2 _ _ _ _)
-    (DNS.ResourceRecord qdn1 _ _ _ _) = qdn1 /= qdn2
-
-addText :: ActionAuthorized -> Runtime -> Apex -> DNSLeafName -> Text -> IO DNS.ResourceRecord
-addText _ rt apex leaf val = do
-    atomicModifyIORef' (rrs rt) (\xs -> (insertRR newRecord xs, ()))
-    pure newRecord
-  where
-    fqdn :: ByteString
-    fqdn = mconcat [Text.encodeUtf8 leaf, ".", getApex apex]
-
-    newRecord :: DNS.ResourceRecord
-    newRecord =
-        DNS.ResourceRecord fqdn DNS.TXT DNS.classIN 300 $ DNS.RD_TXT $ Text.encodeUtf8 val
 
 handleDynamicRegistration :: Runtime -> Server Api
 handleDynamicRegistration runtime =
@@ -201,125 +173,95 @@ handleDynamicRegistration runtime =
         :<|> handleAAAARegister runtime
         :<|> handleListRegistrations runtime
 
-handleAutoRegister :: Runtime -> DNSLeafName -> Maybe Text -> SockAddr -> Maybe Text -> Maybe ChallengeAttempt -> Handler AutoRegistrationResult
-handleAutoRegister rt _ _ _ (Just _) _ = do
-    liftIO $ do
-        Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
-        runTracer (tracer rt) $ RegistrationFailed ProxiedError
-    throwError err400
-handleAutoRegister rt _ _ _ _ Nothing = do
-    liftIO $ do
-        Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
-        runTracer (tracer rt) $ RegistrationFailed AuthError
-    throwError err403
-handleAutoRegister rt dnsleaf apex sockaddr Nothing (Just hmac) = do
-    let hashedpart = (apex, dnsleaf)
-    let auth = verifyHmac rt hashedpart hmac
-    let ipport = IP.fromSockAddr sockaddr
-    case auth of
-        Nothing -> do
-            liftIO $ do
-                Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-                runTracer (tracer rt) $ RegistrationFailed AuthError
-            throwError err403
-        Just success -> do
-            rejectInvalidLeaf rt dnsleaf
-            case ipport of
-                Nothing -> do
-                    liftIO $ do
-                        Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
-                        runTracer (tracer rt) $ RegistrationFailed IPLookupError
-                    throwError err500
-                Just (ip, _) -> liftIO $ do
-                    rr <- addRRa success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf ip
-                    runTracer (tracer rt) $ RegistrationSuccess rr
-                    Prometheus.withLabel (cnt_registrations $ counters rt) "success" Prometheus.incCounter
-                    pure $ AutoRegistrationResult dnsleaf (Text.pack $ show ip)
+handleAutoRegister :: Runtime -> DNSLeafName -> Maybe Text -> SockAddr -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler AutoRegistrationResult
+handleAutoRegister rt _ _ _ (Just _) _ _ =
+    failRegistration rt "error" ProxiedError err400
+handleAutoRegister rt dnsleaf apex sockaddr Nothing authorization hmac =
+    case fst <$> IP.fromSockAddr sockaddr of
+        Nothing -> failRegistration rt "error" IPLookupError err500
+        Just ip -> do
+            let (typ, rdata) = ipRecord ip
+            register rt (Credentials authorization hmac) typ apex dnsleaf $ Just rdata
+            pure $ AutoRegistrationResult dnsleaf (Text.pack $ show ip)
 
-handleTextRegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
-handleTextRegister rt _ _ _ Nothing = do
-    liftIO $ do
-        Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-        runTracer (tracer rt) $ RegistrationFailed AuthError
-    throwError err403
-handleTextRegister rt dnsleaf textval apex (Just hmac) = do
-    let hashedpart = (apex, dnsleaf)
-    let auth = verifyHmac rt hashedpart hmac
-    case auth of
-        Nothing -> do
-            liftIO $ do
-                Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-                runTracer (tracer rt) $ RegistrationFailed AuthError
-            throwError err403
-        Just success -> do
-            rejectInvalidLeaf rt dnsleaf
-            liftIO $ do
-                rr <- addText success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf textval
-                runTracer (tracer rt) $ RegistrationSuccess rr
-                pure (dnsleaf, textval)
+handleTextRegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleTextRegister rt dnsleaf textval apex authorization hmac = do
+    register rt (Credentials authorization hmac) TXT apex dnsleaf $ Just $ DNS.RD_TXT $ Text.encodeUtf8 textval
+    pure (dnsleaf, textval)
 
-handleARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
-handleARegister rt _ _ _ Nothing = do
-    liftIO $ do
-        Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-        runTracer (tracer rt) $ RegistrationFailed AuthError
-    throwError err403
-handleARegister rt dnsleaf textval apex (Just hmac) = do
-    let hashedpart = (apex, dnsleaf)
-    let auth = verifyHmac rt hashedpart hmac
-    case auth of
-        Nothing -> do
-            liftIO $ do
-                Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-                runTracer (tracer rt) $ RegistrationFailed AuthError
-            throwError err403
-        Just success -> do
-            rejectInvalidLeaf rt dnsleaf
-            let ipv4 = IPv4.decode textval
-            case ipv4 of
-                Nothing -> do
-                    liftIO $ do
-                        Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
-                        runTracer (tracer rt) $ RegistrationFailed IPParsingError
-                    throwError err400
-                Just ip -> liftIO $ do
-                    rr <- addRRa success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf (ipv4ToIP ip)
-                    runTracer (tracer rt) $ RegistrationSuccess rr
-                    pure (dnsleaf, textval)
+handleARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleARegister rt dnsleaf textval apex authorization hmac = do
+    register rt (Credentials authorization hmac) A apex dnsleaf $
+        snd . ipRecord . ipv4ToIP <$> IPv4.decode textval
+    pure (dnsleaf, textval)
 
-handleAAAARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
-handleAAAARegister rt _ _ _ Nothing = do
-    liftIO $ do
-        Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-        runTracer (tracer rt) $ RegistrationFailed AuthError
-    throwError err403
-handleAAAARegister rt dnsleaf textval apex (Just hmac) = do
-    let hashedpart = (apex, dnsleaf)
-    let auth = verifyHmac rt hashedpart hmac
-    case auth of
-        Nothing -> do
-            liftIO $ do
-                Prometheus.withLabel (cnt_registrations $ counters rt) "auth-error" Prometheus.incCounter
-                runTracer (tracer rt) $ RegistrationFailed AuthError
-            throwError err403
-        Just success -> do
-            rejectInvalidLeaf rt dnsleaf
-            let ipv6 = IPv6.decode textval
-            case ipv6 of
-                Nothing -> do
-                    liftIO $ do
-                        Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
-                        runTracer (tracer rt) $ RegistrationFailed IPParsingError
-                    throwError err400
-                Just ip -> liftIO $ do
-                    rr <- addRRa success rt (maybe (dnsApex rt) apexFromText apex) dnsleaf (IP.IPv6 $ IP.fromHostAddress6 $ IPv6.toWord32s ip)
-                    runTracer (tracer rt) $ RegistrationSuccess rr
-                    pure (dnsleaf, textval)
+handleAAAARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleAAAARegister rt dnsleaf textval apex authorization hmac = do
+    register rt (Credentials authorization hmac) AAAA apex dnsleaf $
+        snd . ipRecord . IP.IPv6 . IP.fromHostAddress6 . IPv6.toWord32s <$> IPv6.decode textval
+    pure (dnsleaf, textval)
 
-handleListRegistrations :: Runtime -> Maybe ChallengeAttempt -> Handler Registrations
-handleListRegistrations rt _ = do
-    rrs <- liftIO $ readRRs rt
-    pure $ Registrations $ map show rrs
+ipRecord :: IP.IP -> (RecordType, DNS.RData)
+ipRecord (IP.IPv4 ip) = (A, DNS.RD_A ip)
+ipRecord (IP.IPv6 ip) = (AAAA, DNS.RD_AAAA ip)
+
+{- | Authorizes a registration, then checks its leaf and its value ('Nothing'
+when it is not an address), then stores it.
+-}
+register :: Runtime -> Credentials -> RecordType -> Maybe Text -> DNSLeafName -> Maybe DNS.RData -> Handler ()
+register rt creds typ apex leaf value = do
+    auth <- authorized rt creds =<< liftIO (authorizeSet (authenticator rt) (dnsApex rt) creds typ apex leaf)
+    rejectInvalidLeaf rt leaf
+    rdata <- maybe (failRegistration rt "error" IPParsingError err400) pure value
+    case setRecord auth rdata of
+        Nothing -> failRegistration rt "error" RecordTypeError err500
+        Just (record, update) -> liftIO $ do
+            atomicModifyIORef' (rrs rt) $ \xs -> (update xs, ())
+            Prometheus.withLabel (cnt_registrations $ counters rt) "success" Prometheus.incCounter
+            runTracer (tracer rt) $ RegistrationSuccess (authorizedBy auth) record
+
+handleListRegistrations :: Runtime -> Maybe Text -> Maybe ChallengeAttempt -> Handler Registrations
+handleListRegistrations rt authorization hmac = do
+    let creds = Credentials authorization hmac
+    auth <- authorized rt creds =<< liftIO (authorizeList (authenticator rt) creds)
+    Registrations . map show . listRecords auth <$> liftIO (readRRs rt)
+
+{- | Goes on with an authorization, or refuses the request. Refused tokens get
+the errors of RFC 6750; the word in the body says what is wrong, never what
+the token holds.
+-}
+authorized :: Runtime -> Credentials -> Either AuthError a -> Handler a
+authorized rt creds result = do
+    liftIO $ Prometheus.withLabel (cnt_auth $ counters rt) (Text.pack $ show method, outcome) Prometheus.incCounter
+    case result of
+        Right a -> pure a
+        Left err -> failRegistration rt "auth-error" (AuthError method err) $ response err
+  where
+    method = credentialsMethod creds
+    outcome = either authErrorLabel (const "authorized") result
+    reason = LByteString.fromStrict $ Text.encodeUtf8 outcome
+
+    response :: AuthError -> ServerError
+    response err = case err of
+        TokenRefused _ -> challenge "invalid_token" err401
+        TokenReplayed -> challenge "invalid_token" err401
+        NotCovered -> challenge "insufficient_scope" err403
+        NameRefused -> err400{errBody = reason}
+        TooManyUsedTokens -> err503{errBody = reason}
+        _ -> err403{errBody = reason}
+
+    challenge code status =
+        status
+            { errBody = reason
+            , errHeaders = [("WWW-Authenticate", "Bearer error=\"" <> code <> "\", error_description=\"" <> Text.encodeUtf8 outcome <> "\"")]
+            }
+
+failRegistration :: Runtime -> Text -> RegistrationFailedReason -> ServerError -> Handler a
+failRegistration rt status reason err = do
+    liftIO $ do
+        Prometheus.withLabel (cnt_registrations $ counters rt) status Prometheus.incCounter
+        runTracer (tracer rt) $ RegistrationFailed reason
+    throwError err
 
 {- | A leaf may start with the wildcard label @*@ (e.g., @*@ or @*.tun@), which
 then answers for any name below it with no more specific record.  A @*@
@@ -335,24 +277,4 @@ validLeaf leaf =
 rejectInvalidLeaf :: Runtime -> DNSLeafName -> Handler ()
 rejectInvalidLeaf rt leaf
     | validLeaf leaf = pure ()
-    | otherwise = do
-        liftIO $ do
-            Prometheus.withLabel (cnt_registrations $ counters rt) "error" Prometheus.incCounter
-            runTracer (tracer rt) $ RegistrationFailed LeafNameError
-        throwError err400
-
--- (apex?, txt)
-type HashedPart = (Maybe Text, Text)
-
-data ActionAuthorized = ActionAuthorized
-
-verifyHmac :: Runtime -> HashedPart -> ChallengeAttempt -> Maybe ActionAuthorized
-verifyHmac rt (apex, txt) attempt =
-    if attempt == expected
-        then Just ActionAuthorized
-        else Nothing
-  where
-    hashedStr :: ByteString
-    hashedStr = mconcat [maybe "" Text.encodeUtf8 apex, Text.encodeUtf8 txt]
-    hmac = HMAC256.hmac (sharedHmacSecret rt) hashedStr
-    expected = Text.decodeUtf8 $ Base16.encode $ hmac
+    | otherwise = failRegistration rt "error" LeafNameError err400

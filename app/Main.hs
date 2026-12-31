@@ -8,17 +8,23 @@
 module Main where
 
 import Control.Concurrent.Async
+import Control.Exception (bracket)
+import Control.Monad (when)
 import Data.Coerce (coerce)
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.String (fromString)
 import qualified Network.DNS as DNS
 
 import Options.Generic
 
-import Data.ByteString (ByteString)
+import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as ByteString
+import qualified Data.ByteString.Base16 as Base16
+import qualified Data.ByteString.Lazy as LByteString
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as Text
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Network.Wai.Handler.Warp as Warp
 import qualified Network.Wai.Handler.WarpTLS as Warp
 import qualified Network.Wai.Middleware.RequestLogger as RequestLogger
@@ -27,11 +33,16 @@ import qualified Paths_prodapi_web
 import qualified Prod.App as Prod
 import Prod.Status
 import Prod.Tracer (tracePrint)
+import System.Entropy (getEntropy)
 import System.Exit (die)
+import System.IO (hClose, hPutStrLn, stderr)
+import qualified System.Posix.IO as Posix
 import qualified Text.Megaparsec as Megaparsec
 
 import qualified MicroDNS
+import MicroDNS.Authorization (newAuthenticator)
 import qualified MicroDNS.DynamicRegistration as DynamicRegistration
+import qualified MicroDNS.Token as Token
 import Servant
 
 type DNSApex = Text
@@ -44,7 +55,9 @@ data Params
         , dnsTcp :: Bool <?> "also serve DNS over TCP (default: UDP only)"
         , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10; needs --dnsTcp)"
         , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64; needs --dnsTcp)"
-        , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
+        , webTokenKeysFile :: Maybe FilePath <?> "public keys (JWK set) that verify the tokens of the web API; needs --webTokenAudience"
+        , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
+        , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , zoneFile :: FilePath <?> "zonefile"
@@ -56,12 +69,25 @@ data Params
         , dnsTcp :: Bool <?> "also serve DNS over TCP (default: UDP only)"
         , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10; needs --dnsTcp)"
         , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64; needs --dnsTcp)"
-        , webHmacSecretFile :: FilePath <?> "shared secret file for hmac"
+        , webTokenKeysFile :: Maybe FilePath <?> "public keys (JWK set) that verify the tokens of the web API; needs --webTokenAudience"
+        , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
+        , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , certFile :: FilePath <?> "certificate file"
         , keyFile :: FilePath <?> "key file"
         , zoneFile :: FilePath <?> "zonefile"
+        }
+    | Keygen
+        { privateKeyFile :: FilePath <?> "private key file (JWK), which signs tokens"
+        , publicKeysFile :: FilePath <?> "public keys file (JWK set) to write, for --webTokenKeysFile"
+        }
+    | Token
+        { privateKeyFile :: FilePath <?> "private key file (JWK), which signs tokens"
+        , audience :: Text <?> "the --webTokenAudience of the server"
+        , grant :: [Text] <?> "what the token may do, as JSON (repeatable)"
+        , validForSeconds :: Maybe Int <?> "seconds until the token expires (default: 3600)"
+        , singleUse :: Bool <?> "the token is accepted only once"
         }
     deriving (Generic, Show)
 instance ParseRecord Params
@@ -69,6 +95,48 @@ instance ParseRecord Params
 main :: IO ()
 main = do
     args <- getRecord "microdns"
+    case args of
+        Keygen{} -> keygen (unHelpful $ privateKeyFile args) (unHelpful $ publicKeysFile args)
+        Token{} -> mint args
+        _ -> runServer args
+
+-- | Writes a new key pair, in files that must not exist yet.
+keygen :: FilePath -> FilePath -> IO ()
+keygen private public = do
+    key <- Token.generateSigningKey
+    keys <- maybe (die "microdns: no public key") pure $ Token.publicKeySet key
+    writeNew 0o600 private $ Aeson.encode key
+    writeNew 0o644 public $ Aeson.encode keys
+  where
+    writeNew mode path content = do
+        fd <- Posix.openFd path Posix.WriteOnly Posix.defaultFileFlags{Posix.exclusive = True, Posix.creat = Just mode}
+        bracket (Posix.fdToHandle fd) hClose $ \h -> LByteString.hPutStr h $ content <> "\n"
+
+-- | Prints a token.
+mint :: Params -> IO ()
+mint params = do
+    key <- either (die . (("microdns: " <> path <> ": ") <>)) pure . Token.parseSigningKey =<< LByteString.readFile path
+    grants <- traverse parseGrant $ unHelpful $ grant params
+    when (null grants) $ die "microdns: a token needs at least one --grant"
+    when (validity <= 0) $ die "microdns: --validForSeconds must be positive"
+    now <- getPOSIXTime
+    tokenId <- if unHelpful (singleUse params) then Just <$> randomId else pure Nothing
+    -- a little in the past, for a server whose clock is late
+    token <- Token.mintToken key $ Token.Claims [unHelpful $ audience params] (now - 30) (now + fromIntegral validity) tokenId grants
+    either (die . ("microdns: " <>)) (ByteString.putStr . (<> "\n")) token
+  where
+    path = unHelpful $ privateKeyFile params
+    validity = fromMaybe 3600 $ unHelpful $ validForSeconds params
+
+    parseGrant txt =
+        either (\err -> die $ "microdns: --grant " <> Text.unpack txt <> ": " <> err) pure $
+            Aeson.eitherDecodeStrict $
+                Text.encodeUtf8 txt
+
+    randomId = Text.decodeUtf8 . Base16.encode <$> getEntropy 16
+
+runServer :: Params -> IO ()
+runServer args = do
     tcp <- either die pure $ tcpSettings args
     -- app glueing
     healthRt <- (Prod.alwaysReadyRuntime tracePrint)
@@ -106,11 +174,11 @@ main = do
     pure ()
   where
     runWebApp :: Params -> Application -> IO ()
-    runWebApp params@Plain{} webapp =
-        Warp.runSettings (webSettings params) webapp
     runWebApp params@Tls{} webapp =
         let tlsSettings = Warp.tlsSettings (coerce $ certFile params) (coerce $ keyFile params)
          in Warp.runTLS tlsSettings (webSettings params) webapp
+    runWebApp params webapp =
+        Warp.runSettings (webSettings params) webapp
 
     webSettings :: Params -> Warp.Settings
     webSettings params =
@@ -161,9 +229,25 @@ data Runtime = Runtime
 
 initRuntime :: Params -> IO Runtime
 initRuntime params = do
-    secret <- ByteString.readFile (coerce $ webHmacSecretFile params)
+    verifier <- case (unHelpful $ webTokenKeysFile params, unHelpful $ webTokenAudience params) of
+        (Nothing, Nothing) -> pure Nothing
+        (Just path, Just aud) | not (Text.null aud) -> do
+            keys <- either (die . (("microdns: --webTokenKeysFile " <> path <> ": ") <>)) pure . Token.parseVerificationKeys =<< LByteString.readFile path
+            pure $ Just $ Token.Verifier keys aud
+        _ -> die "microdns: --webTokenKeysFile and --webTokenAudience go together, tokens are refused without either"
+    secret <- traverse readSecret $ unHelpful $ webHmacSecretFile params
+    when (isJust secret) $
+        hPutStrLn stderr "microdns: --webHmacSecretFile is deprecated and will be removed, move to tokens (--webTokenKeysFile)"
+    when (isNothing verifier && isNothing secret) $
+        hPutStrLn stderr "microdns: neither --webTokenKeysFile nor --webHmacSecretFile is given, every registration is refused"
+    auth <- newAuthenticator verifier secret
     Runtime
-        <$> DynamicRegistration.initRuntime tracePrint secret (MicroDNS.apexFromText $ coerce $ dnsApex params)
+        <$> DynamicRegistration.initRuntime tracePrint auth (MicroDNS.apexFromText $ coerce $ dnsApex params)
+  where
+    readSecret path = do
+        secret <- ByteString.readFile path
+        when (ByteString.null secret) $ die $ "microdns: --webHmacSecretFile " <> path <> " is empty"
+        pure secret
 
 serveApi :: Runtime -> Server Api
 serveApi Runtime{..} = DynamicRegistration.handleDynamicRegistration dynamicRegistrationRuntime

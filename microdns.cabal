@@ -26,6 +26,7 @@ executable microdns
 
     -- Modules included in this executable, other than Main.
     other-modules: MicroDNS
+                 , MicroDNS.Authorization
                  , MicroDNS.DynamicRegistration
                  , MicroDNS.IPAddress
                  , MicroDNS.DAI
@@ -34,6 +35,7 @@ executable microdns
                  , MicroDNS.Runtime
                  , MicroDNS.Server
                  , MicroDNS.MicroZone
+                 , MicroDNS.Token
                  , MicroDNS.Transport
 
     -- LANGUAGE extensions used by modules in this package.
@@ -46,19 +48,25 @@ executable microdns
         async >= 2.2.5 && < 2.3,
         base16-bytestring >= 1.0.2 && < 1.1,
         case-insensitive >= 1.2.1 && < 1.3,
+        containers >= 0.6.8 && < 0.8,
         cryptohash-sha256 >= 0.11.102 && < 0.12,
         dns >= 4.2.0 && < 4.3,
+        entropy >= 0.4.1 && < 0.5,
         iproute >= 1.7.12 && < 1.8,
         network >= 3.1.4 && < 3.2,
         ip >= 1.7.8 && < 1.8,
+        jose >= 0.12 && < 0.14,
         megaparsec >= 9.6.1 && < 9.7,
         optparse-generic >= 1.5.2 && < 1.6,
         prodapi-core >= 0.1.0 && < 0.2,
         prodapi-web >= 0.1.0 && < 0.2,
         streaming-commons >= 0.2.2 && < 0.3,
         prometheus-client >= 1.1.1 && < 1.2,
+        scientific >= 0.3.7 && < 0.4,
         servant >= 0.20.1 && < 0.21,
         servant-server >= 0.20 && < 0.21,
+        time >= 1.12 && < 1.15,
+        unix >= 2.8 && < 2.9,
         vault >= 0.3.2 && < 0.4,
         wai-extra >= 3.1.14 && < 3.2,
         warp >= 3.3.31 && < 3.4,
@@ -75,29 +83,38 @@ test-suite microdns-test
     other-modules:    ServerSpec
                     , SourcesSpec
                     , MiddlewareSpec
+                    , AuthorizationSpec
+                    , RegistrationSpec
+                    , MicroDNS.Authorization
                     , MicroDNS.DAI
                     , MicroDNS.Handler
                     , MicroDNS.IPAddress
                     , MicroDNS.Middleware
                     , MicroDNS.Runtime
                     , MicroDNS.Server
+                    , MicroDNS.Token
                     , MicroDNS.Transport
     build-depends:
+        aeson >= 2.2.1 && < 2.3,
         base >= 4.19.1 && < 5,
         async >= 2.2.5 && < 2.3,
         base16-bytestring >= 1.0.2 && < 1.1,
         bytestring >= 0.12.1 && < 0.13,
+        containers >= 0.6.8 && < 0.8,
         cryptohash-sha256 >= 0.11.102 && < 0.12,
         dns >= 4.2.0 && < 4.3,
         text >= 2.1.1 && < 2.2,
         iproute >= 1.7.12 && < 1.8,
         ip >= 1.7.8 && < 1.8,
+        jose >= 0.12 && < 0.14,
         network >= 3.1.4 && < 3.2,
         process >= 1.6 && < 1.7,
         prodapi-core >= 0.1.0 && < 0.2,
         prometheus-client >= 1.1.1 && < 1.2,
+        scientific >= 0.3.7 && < 0.4,
         streaming-commons >= 0.2.2 && < 0.3,
         temporary >= 1.3 && < 1.4,
+        time >= 1.12 && < 1.15,
         vault >= 0.3.2 && < 0.4
     hs-source-dirs:   test
                     , src

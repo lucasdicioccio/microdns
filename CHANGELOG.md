@@ -39,6 +39,24 @@
   requests, `traceRequests` does. The zone file and the dynamic registrations
   are now two `withRecords` middlewares around `answerFromRecords`, with the
   same answers as before.
+* Registrations are authorized by tokens: `Authorization: Bearer <JWT>`, signed
+  with EdDSA or ES256 and verified with the public keys of
+  `--webTokenKeysFile`, for the audience `--webTokenAudience`. `exp`, `nbf` and
+  `aud` are required, a `jti` makes a token single-use, and its grants say which
+  apex, names, record types and actions it covers. `microdns keygen` makes the
+  keys and `microdns token` the tokens.
+* The `x-microdns-hmac` header is deprecated, and will be removed in a later
+  release. It works as before with `--webHmacSecretFile`, which is now optional,
+  and refuses to be an empty file. The README says how to move to tokens.
+* `GET /registrations`, breaking: it was open to anyone, and now needs a token
+  with the `list` action, which shows the records its grants cover, or the HMAC
+  of the text `GET /registrations`.
+* Metrics: new `dyn_auth{method,outcome}`. `dyn_registrations{status="success"}`
+  counts all the registrations, not only those of `/register/auto`, and a
+  request to that route without credentials is an `auth-error`, no longer an
+  `error`.
+* A registration replaces the records at its name whatever the case it is
+  written in.
 
 ## 0.3.0.0 -- 2026-12-13
 

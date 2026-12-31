@@ -14,7 +14,7 @@ digraph design {
   }
   subgraph cluster_rr { label="Record sources"; style="rounded"; color="#2e7d32";
     zone [label="MicroDNS.MicroZone\nfixed records, parsed at startup", fillcolor="#e8f5e9", color="#2e7d32"];
-    dyn [label="MicroDNS.DynamicRegistration\nin-memory records, HMAC-checked API", fillcolor="#e8f5e9", color="#2e7d32"];
+    dyn [label="MicroDNS.DynamicRegistration\nin-memory records, token-checked API", fillcolor="#e8f5e9", color="#2e7d32"];
   }
   resolver -> server [label="UDP query"];
   server -> dai;

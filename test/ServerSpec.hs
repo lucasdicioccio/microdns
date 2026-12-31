@@ -11,6 +11,8 @@ module ServerSpec (
 
     -- * running microdns
     withMicrodnsZone,
+    withMicrodnsAuth,
+    writeSecret,
     freePort,
 
     -- * asking it
@@ -162,12 +164,11 @@ succeeds act = either (const False) (const True) <$> (try act :: IO (Either IOEx
 -- | The command line for a DNS port and a web port, over a zone file's lines.
 microdns :: FilePath -> [String] -> PortNumber -> PortNumber -> [String] -> IO CreateProcess
 microdns dir zone webPort port flags = do
-    writeFile (dir <> "/secret") "unsafe"
     writeFile (dir <> "/zone") $ unlines zone
     pure $
         proc "microdns" $
             ["plain", "--dnsPort", show port, "--dnsApex", "example.com."]
-                <> ["--webHmacSecretFile", dir <> "/secret", "--zoneFile", dir <> "/zone"]
+                <> ["--zoneFile", dir <> "/zone"]
                 <> ["--webPort", show webPort, "--webBindAddress", "127.0.0.1"]
                 <> flags
 
@@ -179,13 +180,30 @@ withMicrodns port flags act = do
     webPort <- freePort
     withMicrodnsZone smallZone webPort port flags act
 
--- | Runs microdns over a zone file's lines, on a web port and a DNS port.
+{- | Runs microdns over a zone file's lines, on a web port and a DNS port, with
+an HMAC secret.
+-}
 withMicrodnsZone :: [String] -> PortNumber -> PortNumber -> [String] -> (ProcessHandle -> IO a) -> IO a
 withMicrodnsZone zone webPort port flags act =
+    withMicrodnsAuth writeSecret zone webPort port flags $ const act
+
+{- | The same with the flags that an action returns for the web API's
+authentication, given a directory for its files. The logs of microdns are in
+the file @log@ of that directory.
+-}
+withMicrodnsAuth :: (FilePath -> IO [String]) -> [String] -> PortNumber -> PortNumber -> [String] -> (FilePath -> ProcessHandle -> IO a) -> IO a
+withMicrodnsAuth auth zone webPort port flags act =
     withSystemTempDirectory "microdns-test" $ \dir ->
         withFile (dir <> "/log") WriteMode $ \logs -> do
-            cmd <- microdns dir zone webPort port flags
-            withCreateProcess cmd{std_out = UseHandle logs, std_err = UseHandle logs} $ \_ _ _ -> act
+            authFlags <- auth dir
+            cmd <- microdns dir zone webPort port $ authFlags <> flags
+            withCreateProcess cmd{std_out = UseHandle logs, std_err = UseHandle logs} $ \_ _ _ -> act dir
+
+-- | The secret of 'withMicrodnsZone', and its flags.
+writeSecret :: FilePath -> IO [String]
+writeSecret dir = do
+    writeFile (dir <> "/secret") "unsafe"
+    pure ["--webHmacSecretFile", dir <> "/secret"]
 
 -- | Runs microdns, expected to stop by itself: its exit code and stderr.
 runToExit :: PortNumber -> [String] -> IO (Maybe ExitCode, String)
