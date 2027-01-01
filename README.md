@@ -202,6 +202,12 @@ Expose `TXT ${subzone}.${apex} ${value}` (mostly for ACME-challenge token).
 List the registered records.
 - `GET /registrations`
 
+This one is a help for debugging, off by default: unless microdns runs with
+`--debugListRegistrations`, it answers 404 (`listing-disabled`) to everyone,
+with or without valid credentials. With the flag it still wants a token with
+the `list` action (see below). Requests made while it is off are traced as
+`ListingDisabled` and counted in `dyn_registrations{status="listing-disabled"}`.
+
 ### Record sets
 
 Dynamic records are kept in sets, one per name and type. By default a
@@ -245,7 +251,8 @@ memory, and `dyn_deletions` counts the requests to delete by `status`.
 
 ### Authentication
 
-Every route, `GET /registrations` included, wants a token in the request:
+Every route wants a token in the request, `GET /registrations` included when
+`--debugListRegistrations` turns it on:
 
 ```
 Authorization: Bearer ${token}
@@ -281,8 +288,8 @@ A grant has these four fields and no other:
   wildcards below it;
 - `types`: some of `A`, `AAAA` and `TXT`;
 - `actions`: some of `set` (`POST` on the `/register` routes), `delete`
-  (`DELETE` on them) and `list` (`/registrations`, which only shows the records
-  covered).
+  (`DELETE` on them) and `list` (`GET /registrations`, which only shows the
+  records covered, and needs `--debugListRegistrations`).
 
 One grant has to cover the whole request, and the request only changes records
 of its own name and type, even when the grant covers more. With a token, a name is made of letters, digits, `-` and `_`.
@@ -317,7 +324,8 @@ microdns is given `--webHmacSecretFile`:
 
 The apex is the empty string when missing from the URL query params. That is,
 apex is not replaced with the one given on the command-line. For
-`GET /registrations`, the HMAC is that of the text `GET /registrations`.
+`GET /registrations`, which needs `--debugListRegistrations`, the HMAC is that of
+the text `GET /registrations`.
 
 Without `mode=append`, a registration with the HMAC replaces the records of
 every type at its name, as it always did. With a token it only replaces those
@@ -330,8 +338,10 @@ To move:
    `--webHmacSecretFile`: both kinds of clients are served;
 2. give each client a token with grants for its own names, in place of the
    secret. A request with a bearer token is judged on the token alone, even
-   when it also has an HMAC;
+   when it also has an HMAC. A client that lists the registrations needs a grant
+   with the `list` action, and microdns `--debugListRegistrations`;
 3. when `dyn_auth{method="hmac"}` no longer moves, remove `--webHmacSecretFile`.
+   Without `--debugListRegistrations`, requests to list are not counted there.
 
 ## MicroZone Files
 
@@ -431,7 +441,6 @@ kitchen-sink serve --srcDir website/src --outDir website/www --servMode DEV --ht
 - dynamic registration
   - support more record types
   - remove the deprecated HMAC
-  - only expose known records in debug mode
 - server/handler
   - switch DNS lib to `dnsext`
   - rate limiter
