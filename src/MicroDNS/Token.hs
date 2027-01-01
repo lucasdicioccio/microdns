@@ -99,9 +99,7 @@ renderLabels = Text.intercalate "."
 data RecordType = A | AAAA | TXT
     deriving (Show, Eq, Ord, Enum, Bounded)
 
-{- | What may be done to a record. No route deletes yet; the action is reserved
-so that tokens can already carry it.
--}
+-- | What may be done to a record.
 data Action = Set | Delete | List
     deriving (Show, Eq, Ord, Enum, Bounded)
 

@@ -35,6 +35,7 @@ executable microdns
                  , MicroDNS.Runtime
                  , MicroDNS.Server
                  , MicroDNS.MicroZone
+                 , MicroDNS.RecordStore
                  , MicroDNS.Token
                  , MicroDNS.Transport
 
@@ -84,12 +85,14 @@ test-suite microdns-test
                     , SourcesSpec
                     , MiddlewareSpec
                     , AuthorizationSpec
+                    , RecordStoreSpec
                     , RegistrationSpec
                     , MicroDNS.Authorization
                     , MicroDNS.DAI
                     , MicroDNS.Handler
                     , MicroDNS.IPAddress
                     , MicroDNS.Middleware
+                    , MicroDNS.RecordStore
                     , MicroDNS.Runtime
                     , MicroDNS.Server
                     , MicroDNS.Token

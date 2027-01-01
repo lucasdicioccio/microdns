@@ -42,6 +42,7 @@ import qualified Text.Megaparsec as Megaparsec
 import qualified MicroDNS
 import MicroDNS.Authorization (newAuthenticator)
 import qualified MicroDNS.DynamicRegistration as DynamicRegistration
+import qualified MicroDNS.RecordStore as RecordStore
 import qualified MicroDNS.Token as Token
 import Servant
 
@@ -58,6 +59,7 @@ data Params
         , webTokenKeysFile :: Maybe FilePath <?> "public keys (JWK set) that verify the tokens of the web API; needs --webTokenAudience"
         , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
+        , maxDynamicRecords :: Maybe Int <?> "dynamic records kept at once, further ones are refused (default: 10000)"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , zoneFile :: FilePath <?> "zonefile"
@@ -72,6 +74,7 @@ data Params
         , webTokenKeysFile :: Maybe FilePath <?> "public keys (JWK set) that verify the tokens of the web API; needs --webTokenAudience"
         , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
+        , maxDynamicRecords :: Maybe Int <?> "dynamic records kept at once, further ones are refused (default: 10000)"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , certFile :: FilePath <?> "certificate file"
@@ -229,6 +232,8 @@ data Runtime = Runtime
 
 initRuntime :: Params -> IO Runtime
 initRuntime params = do
+    let maxRecords = fromMaybe (RecordStore.maxRecords RecordStore.defaultLimits) $ unHelpful $ maxDynamicRecords params
+    when (maxRecords <= 0) $ die "microdns: --maxDynamicRecords must be positive"
     verifier <- case (unHelpful $ webTokenKeysFile params, unHelpful $ webTokenAudience params) of
         (Nothing, Nothing) -> pure Nothing
         (Just path, Just aud) | not (Text.null aud) -> do
@@ -242,7 +247,7 @@ initRuntime params = do
         hPutStrLn stderr "microdns: neither --webTokenKeysFile nor --webHmacSecretFile is given, every registration is refused"
     auth <- newAuthenticator verifier secret
     Runtime
-        <$> DynamicRegistration.initRuntime tracePrint auth (MicroDNS.apexFromText $ coerce $ dnsApex params)
+        <$> DynamicRegistration.initRuntime tracePrint auth RecordStore.defaultLimits{RecordStore.maxRecords = maxRecords} (MicroDNS.apexFromText $ coerce $ dnsApex params)
   where
     readSecret path = do
         secret <- ByteString.readFile path
