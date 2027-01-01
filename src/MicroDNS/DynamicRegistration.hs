@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeOperators #-}
 
@@ -7,13 +8,16 @@ module MicroDNS.DynamicRegistration where
 
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (ToJSON)
+import Data.Char (isDigit)
 import qualified Data.ByteString.Lazy as LByteString
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.IP as IP
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import qualified Data.Text.Read as Text
 import GHC.Generics (Generic)
+import GHC.TypeLits (Symbol)
 import Net.IPv4 as IPv4
 import Net.IPv6 as IPv6
 import qualified Network.DNS as DNS
@@ -28,6 +32,8 @@ import Servant.Server
 import MicroDNS.Authorization
 import MicroDNS.Handler (Apex (..))
 import MicroDNS.IPAddress (ipv4ToIP)
+import MicroDNS.RecordStore (Limits, Seconds, Store, StoreError (..))
+import qualified MicroDNS.RecordStore as Store
 import MicroDNS.Token (RecordType (..))
 
 type Api =
@@ -35,6 +41,12 @@ type Api =
         :<|> RegisterTextApi
         :<|> RegisterAApi
         :<|> RegisterAAAAApi
+        :<|> DeleteSetApi "txt"
+        :<|> DeleteValueApi "txt"
+        :<|> DeleteSetApi "a"
+        :<|> DeleteValueApi "a"
+        :<|> DeleteSetApi "aaaa"
+        :<|> DeleteValueApi "aaaa"
         :<|> ListRegistrationsApi
 
 type DNSLeafName = Text
@@ -45,6 +57,8 @@ type AutoRegisterApi =
         :> "auto"
         :> Capture "dns-leaf" DNSLeafName
         :> QueryParam "apex" Text
+        :> QueryParam "mode" Text
+        :> QueryParam "lifetime" Text
         :> RemoteHost
         :> Header "x-forwarded-for" Text
         :> Header "Authorization" Text
@@ -58,6 +72,8 @@ type RegisterTextApi =
         :> Capture "dns-leaf" DNSLeafName
         :> Capture "token" Text
         :> QueryParam "apex" Text
+        :> QueryParam "mode" Text
+        :> QueryParam "lifetime" Text
         :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] (DNSLeafName, Text)
@@ -69,6 +85,8 @@ type RegisterAApi =
         :> Capture "dns-leaf" DNSLeafName
         :> Capture "token" Text
         :> QueryParam "apex" Text
+        :> QueryParam "mode" Text
+        :> QueryParam "lifetime" Text
         :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] (DNSLeafName, Text)
@@ -80,9 +98,32 @@ type RegisterAAAAApi =
         :> Capture "dns-leaf" DNSLeafName
         :> Capture "token" Text
         :> QueryParam "apex" Text
+        :> QueryParam "mode" Text
+        :> QueryParam "lifetime" Text
         :> Header "Authorization" Text
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Post '[JSON] (DNSLeafName, Text)
+
+type DeleteSetApi (typ :: Symbol) =
+    Summary "deletes the records of a name and type"
+        :> "register"
+        :> typ
+        :> Capture "dns-leaf" DNSLeafName
+        :> QueryParam "apex" Text
+        :> Header "Authorization" Text
+        :> Header "x-microdns-hmac" ChallengeAttempt
+        :> Delete '[JSON] DeletionResult
+
+type DeleteValueApi (typ :: Symbol) =
+    Summary "deletes one record of a name and type"
+        :> "register"
+        :> typ
+        :> Capture "dns-leaf" DNSLeafName
+        :> Capture "token" Text
+        :> QueryParam "apex" Text
+        :> Header "Authorization" Text
+        :> Header "x-microdns-hmac" ChallengeAttempt
+        :> Delete '[JSON] DeletionResult
 
 type ListRegistrationsApi =
     Summary "list registrations"
@@ -101,6 +142,14 @@ data AutoRegistrationResult
     deriving (Show, Generic)
 instance ToJSON AutoRegistrationResult
 
+-- | How many records a deletion found; none is not an error.
+newtype DeletionResult
+    = DeletionResult
+    { deleted :: Int
+    }
+    deriving (Show, Generic)
+instance ToJSON DeletionResult
+
 data RegistrationFailedReason
     = AuthError Method AuthError
     | ProxiedError
@@ -108,6 +157,9 @@ data RegistrationFailedReason
     | IPParsingError
     | LeafNameError
     | RecordTypeError
+    | ModeError
+    | LifetimeError
+    | StoreFull StoreError
     deriving (Show)
 
 data Registrations
@@ -120,11 +172,14 @@ instance ToJSON Registrations
 data Trace
     = RegistrationSuccess Authority DNS.ResourceRecord
     | RegistrationFailed RegistrationFailedReason
+    | DeletionSuccess Authority DNSLeafName RecordType Int
+    | DeletionFailed RegistrationFailedReason
     deriving (Show)
 
 data Counters
     = Counters
     { cnt_registrations :: Prometheus.Vector Text Prometheus.Counter
+    , cnt_deletions :: Prometheus.Vector Text Prometheus.Counter
     , cnt_records :: Prometheus.Gauge
     , cnt_auth :: Prometheus.Vector (Text, Text) Prometheus.Counter
     }
@@ -138,6 +193,11 @@ initCounters =
                 (Prometheus.counter (Prometheus.Info "dyn_registrations" "number of DNS registrations"))
             )
         <*> Prometheus.register
+            ( Prometheus.vector
+                "status"
+                (Prometheus.counter (Prometheus.Info "dyn_deletions" "number of requests to delete DNS registrations"))
+            )
+        <*> Prometheus.register
             (Prometheus.gauge (Prometheus.Info "dyn_records" "number of DNS records"))
         <*> Prometheus.register
             ( Prometheus.vector
@@ -149,21 +209,28 @@ data Runtime = Runtime
     { dnsApex :: Apex
     , authenticator :: Authenticator
     , counters :: Counters
-    , rrs :: IORef [DNS.ResourceRecord]
+    , limits :: Limits
+    , store :: IORef Store
     , tracer :: Tracer IO Trace
     , background :: BackgroundVal ()
     }
 
-initRuntime :: Tracer IO Trace -> Authenticator -> Apex -> IO Runtime
-initRuntime tracer auth apex = do
+initRuntime :: Tracer IO Trace -> Authenticator -> Limits -> Apex -> IO Runtime
+initRuntime tracer auth limits apex = do
     counters <- initCounters
-    rrs <- newIORef []
-    let updateCounters = Prometheus.setGauge (cnt_records counters) . fromIntegral . length =<< readIORef rrs
-    bkg <- backgroundLoop Tracer.silent () updateCounters 5000000
-    pure $ Runtime apex auth counters rrs tracer bkg
+    store <- newIORef Store.emptyStore
+    bkg <- backgroundLoop Tracer.silent () (sweepStore counters store) 5000000
+    pure $ Runtime apex auth counters limits store tracer bkg
+  where
+    -- frees the memory of expired records, which are not read anyway
+    sweepStore counters store = do
+        date <- Store.now
+        count <- atomicModifyIORef' store $ \old ->
+            let swept = Store.sweep date old in (swept, Store.size swept)
+        Prometheus.setGauge (cnt_records counters) $ fromIntegral count
 
 readRRs :: Runtime -> IO [DNS.ResourceRecord]
-readRRs = readIORef . rrs
+readRRs rt = Store.records <$> Store.now <*> readIORef (store rt)
 
 handleDynamicRegistration :: Runtime -> Server Api
 handleDynamicRegistration runtime =
@@ -171,71 +238,136 @@ handleDynamicRegistration runtime =
         :<|> handleTextRegister runtime
         :<|> handleARegister runtime
         :<|> handleAAAARegister runtime
+        :<|> handleDeleteSet runtime TXT
+        :<|> handleDeleteValue runtime TXT
+        :<|> handleDeleteSet runtime A
+        :<|> handleDeleteValue runtime A
+        :<|> handleDeleteSet runtime AAAA
+        :<|> handleDeleteValue runtime AAAA
         :<|> handleListRegistrations runtime
 
-handleAutoRegister :: Runtime -> DNSLeafName -> Maybe Text -> SockAddr -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler AutoRegistrationResult
-handleAutoRegister rt _ _ _ (Just _) _ _ =
-    failRegistration rt "error" ProxiedError err400
-handleAutoRegister rt dnsleaf apex sockaddr Nothing authorization hmac =
+handleAutoRegister :: Runtime -> DNSLeafName -> Maybe Text -> Maybe Text -> Maybe Text -> SockAddr -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler AutoRegistrationResult
+handleAutoRegister rt _ _ _ _ _ (Just _) _ _ =
+    failRequest rt Registering "error" ProxiedError err400
+handleAutoRegister rt dnsleaf apex mode lifetime sockaddr Nothing authorization hmac =
     case fst <$> IP.fromSockAddr sockaddr of
-        Nothing -> failRegistration rt "error" IPLookupError err500
+        Nothing -> failRequest rt Registering "error" IPLookupError err500
         Just ip -> do
             let (typ, rdata) = ipRecord ip
-            register rt (Credentials authorization hmac) typ apex dnsleaf $ Just rdata
+            register rt (Credentials authorization hmac) typ apex dnsleaf (Options mode lifetime) $ Just rdata
             pure $ AutoRegistrationResult dnsleaf (Text.pack $ show ip)
 
-handleTextRegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
-handleTextRegister rt dnsleaf textval apex authorization hmac = do
-    register rt (Credentials authorization hmac) TXT apex dnsleaf $ Just $ DNS.RD_TXT $ Text.encodeUtf8 textval
+handleDeleteSet :: Runtime -> RecordType -> DNSLeafName -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler DeletionResult
+handleDeleteSet rt typ dnsleaf apex authorization hmac =
+    unregister rt (Credentials authorization hmac) typ apex dnsleaf Nothing
+
+handleDeleteValue :: Runtime -> RecordType -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler DeletionResult
+handleDeleteValue rt typ dnsleaf textval apex authorization hmac =
+    unregister rt (Credentials authorization hmac) typ apex dnsleaf $ Just $ parseValue typ textval
+
+handleTextRegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleTextRegister = handleRegister TXT
+
+handleARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleARegister = handleRegister A
+
+handleAAAARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleAAAARegister = handleRegister AAAA
+
+handleRegister :: RecordType -> Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
+handleRegister typ rt dnsleaf textval apex mode lifetime authorization hmac = do
+    register rt (Credentials authorization hmac) typ apex dnsleaf (Options mode lifetime) $ parseValue typ textval
     pure (dnsleaf, textval)
 
-handleARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
-handleARegister rt dnsleaf textval apex authorization hmac = do
-    register rt (Credentials authorization hmac) A apex dnsleaf $
-        snd . ipRecord . ipv4ToIP <$> IPv4.decode textval
-    pure (dnsleaf, textval)
-
-handleAAAARegister :: Runtime -> DNSLeafName -> Text -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler (DNSLeafName, Text)
-handleAAAARegister rt dnsleaf textval apex authorization hmac = do
-    register rt (Credentials authorization hmac) AAAA apex dnsleaf $
-        snd . ipRecord . IP.IPv6 . IP.fromHostAddress6 . IPv6.toWord32s <$> IPv6.decode textval
-    pure (dnsleaf, textval)
+-- | Reads the value of a URL; 'Nothing' when it is not an address.
+parseValue :: RecordType -> Text -> Maybe DNS.RData
+parseValue typ textval = case typ of
+    TXT -> Just $ DNS.RD_TXT $ Text.encodeUtf8 textval
+    A -> snd . ipRecord . ipv4ToIP <$> IPv4.decode textval
+    AAAA -> snd . ipRecord . IP.IPv6 . IP.fromHostAddress6 . IPv6.toWord32s <$> IPv6.decode textval
 
 ipRecord :: IP.IP -> (RecordType, DNS.RData)
 ipRecord (IP.IPv4 ip) = (A, DNS.RD_A ip)
 ipRecord (IP.IPv6 ip) = (AAAA, DNS.RD_AAAA ip)
 
-{- | Authorizes a registration, then checks its leaf and its value ('Nothing'
-when it is not an address), then stores it.
+-- | The optional parameters of a registration, as given.
+data Options = Options
+    { optionMode :: Maybe Text
+    , optionLifetime :: Maybe Text
+    }
+
+-- | Whether to add to the records of the same name and type, or replace them.
+parseAppending :: Maybe Text -> Maybe Bool
+parseAppending mode = case mode of
+    Nothing -> Just False
+    Just "replace" -> Just False
+    Just "append" -> Just True
+    Just _ -> Nothing
+
+-- | Whole seconds, from 1 to 999999999 (some 30 years).
+parseLifetime :: Text -> Maybe Seconds
+parseLifetime txt
+    | Text.length txt <= 9 && Text.all isDigit txt
+    , Right (seconds, "") <- Text.decimal txt
+    , seconds > (0 :: Int) =
+        Just $ fromIntegral seconds
+    | otherwise = Nothing
+
+{- | Authorizes a registration, then checks its leaf, its value ('Nothing' when
+it is not an address) and its options, then stores it.
 -}
-register :: Runtime -> Credentials -> RecordType -> Maybe Text -> DNSLeafName -> Maybe DNS.RData -> Handler ()
-register rt creds typ apex leaf value = do
-    auth <- authorized rt creds =<< liftIO (authorizeSet (authenticator rt) (dnsApex rt) creds typ apex leaf)
+register :: Runtime -> Credentials -> RecordType -> Maybe Text -> DNSLeafName -> Options -> Maybe DNS.RData -> Handler ()
+register rt creds typ apex leaf options value = do
+    auth <- authorized rt Registering creds =<< liftIO (authorizeSet (authenticator rt) (dnsApex rt) creds typ apex leaf)
     rejectInvalidLeaf rt leaf
-    rdata <- maybe (failRegistration rt "error" IPParsingError err400) pure value
-    case setRecord auth rdata of
-        Nothing -> failRegistration rt "error" RecordTypeError err500
-        Just (record, update) -> liftIO $ do
-            atomicModifyIORef' (rrs rt) $ \xs -> (update xs, ())
+    rdata <- orFail IPParsingError err400 value
+    appending <- orFail ModeError err400{errBody = "bad-mode"} $ parseAppending $ optionMode options
+    lifetime <- orFail LifetimeError err400{errBody = "bad-lifetime"} $ traverse parseLifetime $ optionLifetime options
+    date <- liftIO Store.now
+    (record, update) <- orFail RecordTypeError err500 $ setRecord auth appending ((date +) <$> lifetime) rdata
+    stored <- liftIO $ atomicModifyIORef' (store rt) $ \old ->
+        either (\err -> (old, Left err)) (\new -> (new, Right ())) $ update (limits rt) date old
+    case stored of
+        Left err -> failRequest rt Registering "error" (StoreFull err) err503{errBody = storeErrorLabel err}
+        Right () -> liftIO $ do
             Prometheus.withLabel (cnt_registrations $ counters rt) "success" Prometheus.incCounter
             runTracer (tracer rt) $ RegistrationSuccess (authorizedBy auth) record
+  where
+    orFail reason err = maybe (failRequest rt Registering "error" reason err) pure
+
+    storeErrorLabel TooManyRecords = "too-many-records"
+    storeErrorLabel TooManyValues = "too-many-values"
+
+{- | Authorizes a deletion, then checks its value, if it has one, then deletes
+that value, or the whole set without one.
+-}
+unregister :: Runtime -> Credentials -> RecordType -> Maybe Text -> DNSLeafName -> Maybe (Maybe DNS.RData) -> Handler DeletionResult
+unregister rt creds typ apex leaf value = do
+    auth <- authorized rt Deleting creds =<< liftIO (authorizeDelete (authenticator rt) (dnsApex rt) creds typ apex leaf)
+    rdata <- maybe (failRequest rt Deleting "error" IPParsingError err400) pure $ sequenceA value
+    liftIO $ do
+        date <- Store.now
+        count <- atomicModifyIORef' (store rt) $ deleteRecords auth rdata date
+        Prometheus.withLabel (cnt_deletions $ counters rt) "success" Prometheus.incCounter
+        runTracer (tracer rt) $ DeletionSuccess (authorizedBy auth) leaf typ count
+        pure $ DeletionResult count
 
 handleListRegistrations :: Runtime -> Maybe Text -> Maybe ChallengeAttempt -> Handler Registrations
 handleListRegistrations rt authorization hmac = do
     let creds = Credentials authorization hmac
-    auth <- authorized rt creds =<< liftIO (authorizeList (authenticator rt) creds)
+    auth <- authorized rt Registering creds =<< liftIO (authorizeList (authenticator rt) creds)
     Registrations . map show . listRecords auth <$> liftIO (readRRs rt)
 
 {- | Goes on with an authorization, or refuses the request. Refused tokens get
 the errors of RFC 6750; the word in the body says what is wrong, never what
 the token holds.
 -}
-authorized :: Runtime -> Credentials -> Either AuthError a -> Handler a
-authorized rt creds result = do
+authorized :: Runtime -> Operation -> Credentials -> Either AuthError a -> Handler a
+authorized rt operation creds result = do
     liftIO $ Prometheus.withLabel (cnt_auth $ counters rt) (Text.pack $ show method, outcome) Prometheus.incCounter
     case result of
         Right a -> pure a
-        Left err -> failRegistration rt "auth-error" (AuthError method err) $ response err
+        Left err -> failRequest rt operation "auth-error" (AuthError method err) $ response err
   where
     method = credentialsMethod creds
     outcome = either authErrorLabel (const "authorized") result
@@ -256,12 +388,19 @@ authorized rt creds result = do
             , errHeaders = [("WWW-Authenticate", "Bearer error=\"" <> code <> "\", error_description=\"" <> Text.encodeUtf8 outcome <> "\"")]
             }
 
-failRegistration :: Runtime -> Text -> RegistrationFailedReason -> ServerError -> Handler a
-failRegistration rt status reason err = do
+-- | What a failure is counted and traced as; listing counts as registering.
+data Operation = Registering | Deleting
+
+failRequest :: Runtime -> Operation -> Text -> RegistrationFailedReason -> ServerError -> Handler a
+failRequest rt operation status reason err = do
     liftIO $ do
-        Prometheus.withLabel (cnt_registrations $ counters rt) status Prometheus.incCounter
-        runTracer (tracer rt) $ RegistrationFailed reason
+        Prometheus.withLabel (counter $ counters rt) status Prometheus.incCounter
+        runTracer (tracer rt) $ failed reason
     throwError err
+  where
+    (counter, failed) = case operation of
+        Registering -> (cnt_registrations, RegistrationFailed)
+        Deleting -> (cnt_deletions, DeletionFailed)
 
 {- | A leaf may start with the wildcard label @*@ (e.g., @*@ or @*.tun@), which
 then answers for any name below it with no more specific record.  A @*@
@@ -277,4 +416,4 @@ validLeaf leaf =
 rejectInvalidLeaf :: Runtime -> DNSLeafName -> Handler ()
 rejectInvalidLeaf rt leaf
     | validLeaf leaf = pure ()
-    | otherwise = failRegistration rt "error" LeafNameError err400
+    | otherwise = failRequest rt Registering "error" LeafNameError err400

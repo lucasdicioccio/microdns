@@ -1,4 +1,7 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RoleAnnotations #-}
 
 {- | Who may do what on the registration API.
 
@@ -27,6 +30,8 @@ module MicroDNS.Authorization (
     authorizedBy,
     authorizeSet,
     setRecord,
+    authorizeDelete,
+    deleteRecords,
 
     -- * reading records
     ListAuthorized,
@@ -51,7 +56,8 @@ import qualified Data.Text.Encoding as Text
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import qualified Network.DNS as DNS
 
-import MicroDNS.Handler (Apex (..), apexFromText, normalizeName)
+import MicroDNS.Handler (Apex (..), apexFromText)
+import qualified MicroDNS.RecordStore as Store
 import MicroDNS.Token
 
 type SharedSecret = ByteString
@@ -108,7 +114,7 @@ bearerToken creds = do
 
 data AuthError
     = NoCredentials
-    | -- | tokens, or HMACs, are not configured
+    | -- | tokens, or HMACs, are not configured, or not accepted for this action
       MethodDisabled
     | HmacMismatch
     | TokenRefused TokenError
@@ -146,52 +152,80 @@ data Authority
       BySharedSecret
     deriving (Show, Eq)
 
--- | Leave to set the records of one type at one name.
-data ActionAuthorized = ActionAuthorized
+-- | Leave to do one action to the records of one type at one name.
+data ActionAuthorized (action :: Action) = ActionAuthorized
     { authorizedBy :: Authority
     , authorizedName :: ByteString
     , authorizedType :: RecordType
     }
     deriving (Show)
 
+-- no coercing the leave to do one action into that to do another
+type role ActionAuthorized nominal
+
 {- | Decides whether a request may set a record of a type, at a leaf of an apex
 (the default one when the request names none).
 -}
-authorizeSet :: Authenticator -> Apex -> Credentials -> RecordType -> Maybe Text -> Text -> IO (Either AuthError ActionAuthorized)
+authorizeSet :: Authenticator -> Apex -> Credentials -> RecordType -> Maybe Text -> Text -> IO (Either AuthError (ActionAuthorized 'Set))
 authorizeSet auth defaultApex creds typ apex leaf =
     case credentialsMethod creds of
         NoMethod -> pure $ Left NoCredentials
         ByHmac -> pure $ ActionAuthorized BySharedSecret legacyName typ <$ checkHmac auth creds (fromMaybe "" apex <> leaf)
-        ByToken -> withToken auth creds $ \grants -> do
-            apexLabels <- orElse NameRefused $ parseLabels =<< maybe (decodeApex defaultApex) Just apex
-            leafLabels <- orElse NameRefused $ parseLeaf leaf
-            _ <- orElse NameRefused $ if nameLength (leafLabels <> apexLabels) <= 253 then Just () else Nothing
-            grant <- orElse NotCovered $ find (\g -> covers g Set typ apexLabels leafLabels) grants
-            pure $ ActionAuthorized (ByGrant grant) (Text.encodeUtf8 $ renderLabels (leafLabels <> apexLabels) <> ".") typ
+        ByToken -> withToken auth creds $ decideByGrants Set defaultApex typ apex leaf
   where
     legacyName = mconcat [Text.encodeUtf8 leaf, ".", getApex $ maybe defaultApex apexFromText apex]
-    nameLength = Text.length . renderLabels
+
+{- | Decides whether a request may delete records, as 'authorizeSet' does. Only
+by token: an HMAC says nothing of the action, so one seen on a registration
+would delete it.
+-}
+authorizeDelete :: Authenticator -> Apex -> Credentials -> RecordType -> Maybe Text -> Text -> IO (Either AuthError (ActionAuthorized 'Delete))
+authorizeDelete auth defaultApex creds typ apex leaf =
+    case credentialsMethod creds of
+        NoMethod -> pure $ Left NoCredentials
+        ByHmac -> pure $ Left MethodDisabled
+        ByToken -> withToken auth creds $ decideByGrants Delete defaultApex typ apex leaf
+
+-- | The callers' types say which action this is the leave for.
+decideByGrants :: Action -> Apex -> RecordType -> Maybe Text -> Text -> [Grant] -> Either AuthError (ActionAuthorized action)
+decideByGrants action defaultApex typ apex leaf grants = do
+    apexLabels <- orElse NameRefused $ parseLabels =<< maybe (decodeApex defaultApex) Just apex
+    leafLabels <- orElse NameRefused $ parseLeaf leaf
+    let name = renderLabels (leafLabels <> apexLabels)
+    _ <- orElse NameRefused $ if Text.length name <= 253 then Just () else Nothing
+    grant <- orElse NotCovered $ find (\g -> covers g action typ apexLabels leafLabels) grants
+    pure $ ActionAuthorized (ByGrant grant) (Text.encodeUtf8 name <> ".") typ
 
 -- | Not through 'normalizeName', which throws on what is not UTF-8.
 decodeApex :: Apex -> Maybe Text
 decodeApex = either (const Nothing) Just . Text.decodeUtf8' . getApex
 
-{- | Sets the authorized record: it replaces those that this authority may set
-at the same name, whatever their type, and leaves the others alone. 'Nothing'
-when the data is not of the authorized type.
+{- | Sets the authorized record, until its expiry if it has one: in place of the
+others of its name and type, or next to them when appending. 'Nothing' when
+the data is not of the authorized type.
+
+The shared secret keeps what it always did when not appending: its record
+replaces those of every type at the name.
 -}
-setRecord :: ActionAuthorized -> DNS.RData -> Maybe (DNS.ResourceRecord, [DNS.ResourceRecord] -> [DNS.ResourceRecord])
-setRecord auth rdata
-    | typeOf rdata == Just (authorizedType auth) = Just (record, \rrs -> record : filter (not . replaced) rrs)
+setRecord :: ActionAuthorized 'Set -> Bool -> Maybe Store.Seconds -> DNS.RData -> Maybe (DNS.ResourceRecord, Store.Limits -> Store.Seconds -> Store.Store -> Either Store.StoreError Store.Store)
+setRecord auth appending expiry rdata
+    | typeOf rdata == Just typ = Just (record, \limits date -> Store.insert limits date replacing typ expiry record)
     | otherwise = Nothing
   where
-    record = DNS.ResourceRecord (authorizedName auth) (dnsType $ authorizedType auth) DNS.classIN 300 rdata
+    typ = authorizedType auth
+    record = DNS.ResourceRecord (authorizedName auth) (dnsType typ) DNS.classIN 300 rdata
 
-    replaced rr = normalizeName (DNS.rrname rr) == normalizeName (authorizedName auth) && mayReplace rr
+    replacing
+        | appending = Store.ReplacingNothing
+        | otherwise = case authorizedBy auth of
+            BySharedSecret -> Store.ReplacingName
+            ByGrant _ -> Store.ReplacingSet
 
-    mayReplace rr = case authorizedBy auth of
-        BySharedSecret -> True
-        ByGrant grant -> maybe False (`Set.member` grantTypes grant) $ typeOf $ DNS.rdata rr
+{- | Deletes the records of the authorized name and type, or only the one with
+some data, and says how many there were.
+-}
+deleteRecords :: ActionAuthorized 'Delete -> Maybe DNS.RData -> Store.Seconds -> Store.Store -> (Store.Store, Int)
+deleteRecords auth value date = Store.delete date (authorizedName auth) (authorizedType auth) value
 
 typeOf :: DNS.RData -> Maybe RecordType
 typeOf (DNS.RD_A _) = Just A

@@ -202,6 +202,47 @@ Expose `TXT ${subzone}.${apex} ${value}` (mostly for ACME-challenge token).
 List the registered records.
 - `GET /registrations`
 
+### Record sets
+
+Dynamic records are kept in sets, one per name and type. By default a
+registration replaces the set of its own name and type, and leaves the other
+types at that name alone: registering a `TXT` keeps the `A`, and registering an
+`AAAA` keeps the `A` too. Two optional parameters go with every `/register`
+route:
+
+- `mode=append` adds the value to its set instead (`mode=replace` is the
+  default). Adding a value that is already there keeps one, with the new
+  lifetime;
+- `lifetime=:seconds`, from 1 to 999999999: the record is gone after that.
+  Without it, the record stays until it is replaced, deleted, or microdns
+  restarts.
+
+An ACME order for `example.com` and `*.example.com` needs two values at once:
+
+```console
+curl -X POST -H "Authorization: Bearer $token" "https://ns1.example.com:3333/register/txt/_acme-challenge/$first?lifetime=600"
+curl -X POST -H "Authorization: Bearer $token" "https://ns1.example.com:3333/register/txt/_acme-challenge/$second?mode=append&lifetime=600"
+```
+
+The TTL of an answer is 300 seconds, or what is left of the lifetime of the
+first record of the set to expire, so that caches do not keep it for longer.
+
+Delete one value, or the whole set of a name and type (`a`, `aaaa` or `txt`):
+- `DELETE /register/txt/:subzone/:value?apex=:apex`
+- `DELETE /register/txt/:subzone?apex=:apex`
+
+The answer says how many records were deleted, e.g. `{"deleted":1}`; zero is not
+an error. An empty value deletes the whole set, so check that a script's
+variable is set. Deleting needs a token whose grant has the `delete` action.
+There is no way to delete with the HMAC, nor to delete a record of the zone
+file.
+
+microdns keeps at most `--maxDynamicRecords` records (10000 by default), and 32
+in one set. Above that a registration gets a 503 (`too-many-records` or
+`too-many-values`) and changes nothing. The `dyn_records` metric is the number
+of records, counted every five seconds when the expired ones are removed from
+memory, and `dyn_deletions` counts the requests to delete by `status`.
+
 ### Authentication
 
 Every route, `GET /registrations` included, wants a token in the request:
@@ -239,13 +280,12 @@ A grant has these four fields and no other:
   every name of the apex. An exact name may start with `*`, a suffix covers the
   wildcards below it;
 - `types`: some of `A`, `AAAA` and `TXT`;
-- `actions`: some of `set` (the `/register` routes), `list` (`/registrations`,
-  which only shows the records covered) and `delete` (reserved: no route
-  deletes yet).
+- `actions`: some of `set` (`POST` on the `/register` routes), `delete`
+  (`DELETE` on them) and `list` (`/registrations`, which only shows the records
+  covered).
 
-One grant has to cover the whole request. A registration replaces the records
-that its grant covers at that name, whatever their type, and leaves the others.
-With a token, a name is made of letters, digits, `-` and `_`.
+One grant has to cover the whole request, and the request only changes records
+of its own name and type, even when the grant covers more. With a token, a name is made of letters, digits, `-` and `_`.
 
 Any other tool can mint tokens: sign with EdDSA (Ed25519) or ES256 (P-256),
 nothing else is accepted, and set these claims:
@@ -278,6 +318,11 @@ microdns is given `--webHmacSecretFile`:
 The apex is the empty string when missing from the URL query params. That is,
 apex is not replaced with the one given on the command-line. For
 `GET /registrations`, the HMAC is that of the text `GET /registrations`.
+
+Without `mode=append`, a registration with the HMAC replaces the records of
+every type at its name, as it always did. With a token it only replaces those
+of its own type: a client that relied on the former, such as a host going from
+IPv4 to IPv6 with `/register/auto`, has to delete the other type.
 
 To move:
 
@@ -391,5 +436,4 @@ kitchen-sink serve --srcDir website/src --outDir website/www --servMode DEV --ht
   - switch DNS lib to `dnsext`
   - rate limiter
 - runtime/app
-  - optionally count zones (unbounded storage required)
   - optionally expose a "self SRV record"

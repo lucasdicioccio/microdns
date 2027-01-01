@@ -32,6 +32,9 @@ registrationChecks :: [(String, IO Bool)]
 registrationChecks =
     [ ("tokens over HTTP: every route, allowed and refused", tokensOnly)
     , ("tokens and the HMAC side by side", bothMethods)
+    , ("two TXT values at one name, deleted one by one, and refused deletes", deletions)
+    , ("registrations with a lifetime expire", lifetimes)
+    , ("registrations over --maxDynamicRecords are refused", bounded)
     , ("keygen does not overwrite, and keeps the private key to its owner", keygenFiles)
     , ("token refuses what it cannot sign", mintRefusals)
     , ("a server does not start with keys it cannot trust", startRefusals)
@@ -114,9 +117,9 @@ tokensOnly = do
                 , status "a, not an address" 400 =<< post "/register/a/home/nope" (bearer home)
                 , status "auto" 200 =<< post "/register/auto/home" (bearer home)
                 , answer port "auto" "home.example.com." DNS.A [DNS.RD_A "127.0.0.1"]
-                , status "aaaa replaces the a" 200 =<< post "/register/aaaa/home/2001:db8::1" (bearer home)
+                , status "aaaa" 200 =<< post "/register/aaaa/home/2001:db8::1" (bearer home)
                 , answer port "aaaa" "home.example.com." DNS.AAAA [DNS.RD_AAAA "2001:db8::1"]
-                , answer port "no a left" "home.example.com." DNS.A []
+                , answer port "the a is still there" "home.example.com." DNS.A [DNS.RD_A "127.0.0.1"]
                 ]
         metrics <- maybe "" snd <$> http webPort "GET" "/metrics" []
         counted <-
@@ -129,6 +132,103 @@ tokensOnly = do
         silent <- check "no token in the logs" $ not $ any (\t -> any (`ByteString.isInfixOf` logs) $ drop 1 $ Char8.split '.' t) [home, lister, acme, once, forged, elsewhere, shortLived]
         traced <- check "refusals are in the logs" $ "NotCovered" `ByteString.isInfixOf` logs
         pure $ and $ results <> counted <> [silent, traced]
+
+challengeGrant, readerGrant :: String
+challengeGrant = "{\"apex\":\"example.com.\",\"name\":{\"exact\":\"_acme-challenge\"},\"types\":[\"TXT\"],\"actions\":[\"set\",\"delete\"]}"
+readerGrant = "{\"apex\":\"example.com.\",\"name\":{\"suffix\":\"@\"},\"types\":[\"A\",\"AAAA\",\"TXT\"],\"actions\":[\"list\"]}"
+
+deletions :: IO Bool
+deletions = do
+    port <- freePort
+    webPort <- freePort
+    withMicrodnsAuth (\dir -> (<>) <$> withKeys dir <*> writeSecret dir) [] webPort port [] $ \dir mdns -> do
+        _ <- untilJust mdns $ http webPort "GET" "/registrations" []
+        acme <- token dir ["--grant", challengeGrant]
+        setter <- token dir ["--grant", "{\"apex\":\"example.com.\",\"name\":{\"exact\":\"_acme-challenge\"},\"types\":[\"A\",\"AAAA\",\"TXT\"],\"actions\":[\"set\"]}"]
+        address <- token dir ["--grant", "{\"apex\":\"example.com.\",\"name\":{\"exact\":\"_acme-challenge\"},\"types\":[\"A\",\"AAAA\"],\"actions\":[\"delete\"]}"]
+        let post path = http webPort "POST" path
+            delete path = http webPort "DELETE" path
+            hmac = [("x-microdns-hmac", Base16.encode $ SHA256.hmac "unsafe" "_acme-challenge")]
+            txts what wanted = do
+                got <- fmap (map DNS.rdata . DNS.answer) <$> askUDP loopback port "_acme-challenge.example.com." DNS.TXT
+                check (what <> ": wanted " <> show wanted <> ", got " <> show got) $ got == Just (map DNS.RD_TXT wanted)
+        results <-
+            sequence
+                [ status "a at the same name" 200 =<< post "/register/a/_acme-challenge/192.0.2.7" (bearer setter)
+                , status "first value" 200 =<< post "/register/txt/_acme-challenge/one" (bearer acme)
+                , status "second value" 200 =<< post "/register/txt/_acme-challenge/two?mode=append" (bearer acme)
+                , txts "both values" ["two", "one"]
+                , expect "an unknown mode" (400, "bad-mode") =<< post "/register/txt/_acme-challenge/three?mode=add" (bearer acme)
+                , expect "delete, no credentials" (403, "no-credentials") =<< delete "/register/txt/_acme-challenge" []
+                , expect "delete, an HMAC" (403, "disabled") =<< delete "/register/txt/_acme-challenge" hmac
+                , expect "delete, a token that may only set" (403, "not-covered") =<< delete "/register/txt/_acme-challenge/one" (bearer setter)
+                , expect "delete, another name" (403, "not-covered") =<< delete "/register/txt/home" (bearer acme)
+                , expect "delete, another type" (403, "not-covered") =<< delete "/register/a/_acme-challenge" (bearer acme)
+                , expect "delete, a token for other types" (403, "not-covered") =<< delete "/register/txt/_acme-challenge/one" (bearer address)
+                , expect "delete, not an address" (400, "") =<< delete "/register/a/_acme-challenge/one" (bearer address)
+                , txts "refusals delete nothing" ["two", "one"]
+                , expect "delete one value" (200, "{\"deleted\":1}") =<< delete "/register/txt/_ACME-challenge/one" (bearer acme)
+                , txts "the other value" ["two"]
+                , expect "delete it again" (200, "{\"deleted\":0}") =<< delete "/register/txt/_acme-challenge/one" (bearer acme)
+                , status "another value" 200 =<< post "/register/txt/_acme-challenge/three?mode=append" (bearer acme)
+                , expect "delete the set" (200, "{\"deleted\":2}") =<< delete "/register/txt/_acme-challenge" (bearer acme)
+                , txts "no value" []
+                , answer port "the a was never touched" "_acme-challenge.example.com." DNS.A [DNS.RD_A "192.0.2.7"]
+                , status "aaaa" 200 =<< post "/register/aaaa/_acme-challenge/2001:db8::1" (bearer setter)
+                , expect "delete the aaaa, spelled otherwise" (200, "{\"deleted\":1}") =<< delete "/register/aaaa/_acme-challenge/2001:DB8:0::1" (bearer address)
+                , status "txt by HMAC" 200 =<< post "/register/txt/_acme-challenge/four" hmac
+                , answer port "an HMAC still replaces every type" "_acme-challenge.example.com." DNS.A []
+                ]
+        metrics <- maybe "" snd <$> http webPort "GET" "/metrics" []
+        counted <- traverse (\line -> check ("metric " <> show line) $ line `ByteString.isInfixOf` metrics) ["dyn_deletions{status=\"success\"} 4", "dyn_deletions{status=\"auth-error\"} 6", "dyn_deletions{status=\"error\"} 1"]
+        pure $ and $ results <> counted
+
+lifetimes :: IO Bool
+lifetimes = do
+    port <- freePort
+    webPort <- freePort
+    withMicrodnsAuth withKeys [] webPort port [] $ \dir mdns -> do
+        _ <- untilJust mdns $ http webPort "GET" "/registrations" []
+        acme <- token dir ["--grant", challengeGrant]
+        reader <- token dir ["--grant", readerGrant]
+        let post path = http webPort "POST" path (bearer acme)
+        before <-
+            sequence
+                [ status "for good" 200 =<< post "/register/txt/_acme-challenge/long"
+                , status "for two seconds" 200 =<< post "/register/txt/_acme-challenge/short?mode=append&lifetime=2"
+                , do
+                    got <- fmap (map (\rr -> (DNS.rdata rr, DNS.rrttl rr <= 2)) . DNS.answer) <$> askUDP loopback port "_acme-challenge.example.com." DNS.TXT
+                    check ("both, not to be cached for longer: got " <> show got) $ got == Just [(DNS.RD_TXT "short", True), (DNS.RD_TXT "long", True)]
+                ]
+        refused <- traverse (\l -> expect ("lifetime " <> show l) (400, "bad-lifetime") =<< post ("/register/txt/_acme-challenge/x?lifetime=" <> l)) ["", "0", "-1", "1.5", "5m", "1000000000"]
+        threadDelay 2_100_000
+        after <-
+            sequence
+                [ answer port "expired" "_acme-challenge.example.com." DNS.TXT [DNS.RD_TXT "long"]
+                , expect "not listed either" (200, "{\"registrations\":[\"ResourceRecord {rrname = \\\"_acme-challenge.example.com.\\\", rrtype = TXT, rrclass = 1, rrttl = 300, rdata = \\\"long\\\"}\"]}") =<< http webPort "GET" "/registrations" (bearer reader)
+                ]
+        -- the sweep runs every five seconds
+        threadDelay 5_000_000
+        metrics <- maybe "" snd <$> http webPort "GET" "/metrics" []
+        swept <- check "the gauge after a sweep" $ "dyn_records 1" `ByteString.isInfixOf` metrics
+        pure $ and $ before <> refused <> after <> [swept]
+
+bounded :: IO Bool
+bounded = do
+    port <- freePort
+    webPort <- freePort
+    withMicrodnsAuth writeSecret [] webPort port ["--maxDynamicRecords", "2"] $ \_ mdns -> do
+        _ <- untilJust mdns $ http webPort "GET" "/registrations" []
+        let post leaf value = http webPort "POST" ("/register/txt/" <> leaf <> "/" <> value) [("x-microdns-hmac", Base16.encode $ SHA256.hmac "unsafe" leaf)]
+        and
+            <$> sequence
+                [ status "first" 200 =<< post "a" "one"
+                , status "second" 200 =<< post "b" "one"
+                , expect "third" (503, "too-many-records") =<< post "c" "one"
+                , status "in place of the first" 200 =<< post "a" "two"
+                , answer port "the first" "a.example.com." DNS.TXT [DNS.RD_TXT "two"]
+                , answer port "the third" "c.example.com." DNS.TXT []
+                ]
 
 bothMethods :: IO Bool
 bothMethods = do
@@ -193,6 +293,7 @@ startRefusals = withSystemTempDirectory "microdns-test" $ \dir -> do
             , ("--webTokenAudience", ["--webTokenKeysFile", dir <> "/public.jwks"])
             , ("--webTokenAudience", ["--webTokenAudience", "test"])
             , ("--webTokenAudience", ["--webTokenKeysFile", dir <> "/public.jwks", "--webTokenAudience", ""])
+            , ("--maxDynamicRecords", ["--maxDynamicRecords", "0"])
             , ("is empty", ["--webHmacSecretFile", dir <> "/empty"])
             ]
   where

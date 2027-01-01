@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 {- | Tokens, grants and the legacy HMAC, without the server. Every key is made
@@ -29,6 +30,7 @@ import qualified Network.DNS as DNS
 
 import MicroDNS.Authorization
 import MicroDNS.Handler (apexFromText)
+import qualified MicroDNS.RecordStore as Store
 import MicroDNS.Token
 
 authorizationChecks :: [(String, IO Bool)]
@@ -277,12 +279,20 @@ bearer :: ByteString -> Credentials
 bearer token = Credentials (Just $ "Bearer " <> Text.decodeUtf8 token) Nothing
 
 -- | Asks to set a record with a token over some grants.
-asking :: [Value] -> RecordType -> Maybe Text -> Text -> IO (Either AuthError ActionAuthorized)
+asking :: [Value] -> RecordType -> Maybe Text -> Text -> IO (Either AuthError (ActionAuthorized 'Set))
 asking grants typ apex leaf = do
     s <- setup
     auth <- newAuthenticator (Just $ verifier s) Nothing
     token <- signedWith (key s) JOSE.EdDSA $ claimsJson (now s) [("microdns_grants", toJSON grants)]
     authorizeSet auth (apexFromText "example.com") (bearer token) typ apex leaf
+
+-- | Asks to delete a record with a token over some grants.
+askingDelete :: [Value] -> RecordType -> Maybe Text -> Text -> IO (Either AuthError (ActionAuthorized 'Delete))
+askingDelete grants typ apex leaf = do
+    s <- setup
+    auth <- newAuthenticator (Just $ verifier s) Nothing
+    token <- signedWith (key s) JOSE.EdDSA $ claimsJson (now s) [("microdns_grants", toJSON grants)]
+    authorizeDelete auth (apexFromText "example.com") (bearer token) typ apex leaf
 
 isError :: AuthError -> Either AuthError a -> Bool
 isError err = either (== err) (const False)
@@ -295,6 +305,15 @@ requestChecks =
     , ("request: another name", notCovered <$> asking [grantJson []] A Nothing "work")
     , ("request: another type", notCovered <$> asking [grantJson []] TXT Nothing "home")
     , ("request: another action", notCovered <$> asking [grantJson [texts "actions" ["list", "delete"]]] A Nothing "home")
+    , ("request: deleting wants the delete action", do
+        refused <- askingDelete [grantJson []] A Nothing "home"
+        allowed <- askingDelete [deleting []] A Nothing "HOME"
+        pure $ notCovered refused && (authorizedBy <$> allowed) == Right (ByGrant $ grantOf [texts "actions" ["delete"]]))
+    , ("request: deleting another name, type or apex", all notCovered <$> sequence [askingDelete [deleting []] A Nothing "work", askingDelete [deleting []] TXT Nothing "home", askingDelete [deleting []] A (Just "evil-example.com") "home"])
+    , ("request: deleting a bad name", all (isError NameRefused) <$> traverse (askingDelete [deleting [suffix "@"]] A Nothing) ["", "a\\.home", "home.", "a.*"])
+    , ("request: an HMAC cannot delete", do
+        auth <- newAuthenticator Nothing (Just "unsafe")
+        isError MethodDisabled <$> authorizeDelete auth (apexFromText "example.com") (Credentials Nothing $ Just $ hmacOf "home") A Nothing "home")
     , ("request: grants do not add up", notCovered <$> asking [grantJson [texts "types" ["TXT"]], grantJson [exact "work"]] A Nothing "home")
     , ("request: escapes, empty labels and stray wildcards", all (isError NameRefused) <$> traverse (asking [grantJson [suffix "@"]] A Nothing) ["", "a\\.home", "a..home", "home.", "a.*", "@", "a b"])
     , ("request: a bad apex", all (isError NameRefused) <$> traverse (\apex -> asking [grantJson [suffix "@"]] A (Just apex) "home") ["", ".", "example..com", "*.com"])
@@ -304,7 +323,9 @@ requestChecks =
     , ("request: another scheme leaves the HMAC alone", isRight <$> with (Credentials (Just "Basic x") (Just $ hmacOf "example.com.home")))
     ]
   where
+    notCovered :: Either AuthError a -> Bool
     notCovered = isError NotCovered
+    deleting changes = grantJson $ texts "actions" ["delete"] : changes
     with creds = do
         auth <- newAuthenticator Nothing (Just "unsafe")
         authorizeSet auth (apexFromText "example.com.") creds A (Just "example.com.") "home"
@@ -314,18 +335,26 @@ hmacOf = Text.decodeUtf8 . Base16.encode . SHA256.hmac "unsafe"
 
 recordChecks :: [(String, IO Bool)]
 recordChecks =
-    [ ("record: at the authorized name", names "example.com." "home" $ \rr _ -> DNS.rrname rr == "home.example.com.")
+    [ ("record: at the authorized name", names "example.com." "home" $ \rr -> DNS.rrname rr == "home.example.com.")
     , ("record: data of another type is refused", do
         auth <- asking [grantJson []] A Nothing "home"
-        pure $ either (const False) (isNothing . (`setRecord` DNS.RD_TXT "x")) auth)
-    , ("record: replaces only what the grant covers", names "example.com." "home" $ \rr update ->
-        update [txt "home.example.com.", old "HOME.example.com", old "work.example.com."] == [rr, txt "home.example.com.", old "work.example.com."])
-    , ("record: an HMAC replaces every type", do
-        auth <- newAuthenticator Nothing (Just "unsafe")
-        result <- authorizeSet auth (apexFromText "example.com") (Credentials Nothing $ Just $ hmacOf "home") A Nothing "home"
-        pure $ case (`setRecord` address) <$> result of
-            Right (Just (rr, update)) -> update [txt "home.example.com.", old "work.example.com."] == [rr, old "work.example.com."]
-            _ -> False)
+        pure $ either (const False) (isNothing . setting False (DNS.RD_TXT "x")) auth)
+    , ("record: a token replaces its type only, even when it covers others", do
+        auth <- asking [grantJson [texts "types" ["A", "AAAA", "TXT"]]] A Nothing "home"
+        pure $ after False auth == Just [new, txt "home.example.com.", old "work.example.com."])
+    , ("record: appending replaces nothing", do
+        auth <- asking [grantJson []] A Nothing "home"
+        pure $ after True auth == Just [new, old "HOME.example.com", txt "home.example.com.", old "work.example.com."])
+    , ("record: an HMAC replaces every type", (== Just [new, old "work.example.com."]) . after False <$> byHmac)
+    , ("record: an HMAC may append too", (== Just [new, old "HOME.example.com", txt "home.example.com.", old "work.example.com."]) . after True <$> byHmac)
+    , ("record: a deletion is of the authorized name and type", do
+        auth <- askingDelete [grantJson [texts "types" ["A", "TXT"], texts "actions" ["delete"]]] A Nothing "home"
+        pure $ case auth of
+            Right leave ->
+                let (store, count) = deleteRecords leave Nothing 0 before
+                    (same, none) = deleteRecords leave (Just address) 0 before
+                 in count == 1 && Store.records 0 store == [txt "home.example.com.", old "work.example.com."] && none == 0 && Store.size same == 3
+            Left _ -> False)
     , ("list: only what the grants cover", do
         s <- setup
         auth <- newAuthenticator (Just $ verifier s) Nothing
@@ -345,10 +374,27 @@ recordChecks =
     old name = DNS.ResourceRecord name DNS.A DNS.classIN 300 $ DNS.RD_A "192.0.2.9"
     txt name = DNS.ResourceRecord name DNS.TXT DNS.classIN 300 $ DNS.RD_TXT "x"
 
+    new = DNS.ResourceRecord "home.example.com." DNS.A DNS.classIN 300 address
+
+    setting appending value auth = setRecord auth appending Nothing value
+
+    byHmac = do
+        auth <- newAuthenticator Nothing (Just "unsafe")
+        authorizeSet auth (apexFromText "example.com") (Credentials Nothing $ Just $ hmacOf "home") A Nothing "home"
+
+    before = foldl stored Store.emptyStore [(A, old "HOME.example.com"), (TXT, txt "home.example.com."), (A, old "work.example.com.")]
+    stored store (typ, rr) = either (error . show) id $ Store.insert Store.defaultLimits 0 Store.ReplacingSet typ Nothing rr store
+
+    -- the records once the address is set
+    after :: Bool -> Either AuthError (ActionAuthorized 'Set) -> Maybe [DNS.ResourceRecord]
+    after appending auth = case setting appending address <$> auth of
+        Right (Just (_, update)) -> either (const Nothing) (Just . Store.records 0) $ update Store.defaultLimits 0 before
+        _ -> Nothing
+
     names apex leaf ok = do
         auth <- asking [grantJson []] A (Just apex) leaf
-        pure $ case (`setRecord` address) <$> auth of
-            Right (Just (rr, update)) -> ok rr update
+        pure $ case setting False address <$> auth of
+            Right (Just (rr, _)) -> ok rr
             _ -> False
 
 replayChecks :: [(String, IO Bool)]

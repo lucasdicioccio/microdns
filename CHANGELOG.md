@@ -57,6 +57,24 @@
   `error`.
 * A registration replaces the records at its name whatever the case it is
   written in.
+* Dynamic records are sets, one per name and type. With a token, a registration
+  only replaces the records of its own type: a `TXT` no longer drops the `A` of
+  the same name, nor an `AAAA` the `A`. With the deprecated HMAC it still
+  replaces every type.
+* `mode=append` on the `/register` routes adds a value next to the others, e.g.
+  for two ACME challenges at one name.
+* `lifetime=<seconds>` on the `/register` routes makes a record expire. The TTL
+  of an answer goes down with what is left.
+* New `DELETE /register/{a,aaaa,txt}/:subzone` and
+  `DELETE /register/{a,aaaa,txt}/:subzone/:value`, for tokens with the `delete`
+  action. The HMAC cannot delete.
+* `--maxDynamicRecords` bounds the dynamic records, to 10000 by default, and a
+  set holds 32 values at most: further registrations get a 503. There was no
+  bound before.
+* `GET /registrations` lists records by name and type; it was the latest first.
+* Metrics: new `dyn_deletions{status}`.
+* `MicroDNS.DynamicRegistration`, breaking: `initRuntime` takes the `Limits` of
+  the new `MicroDNS.RecordStore`.
 
 ## 0.3.0.0 -- 2026-12-13
 
