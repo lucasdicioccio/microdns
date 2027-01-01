@@ -180,11 +180,11 @@ stock =
                 _ -> False
         )
     ,
-        ( "countRequests: messages, questions, responses, records and reasons to ignore"
+        ( "countRequests: messages, questions unless ignored, responses, records and reasons to ignore"
         , do
             cnt <- initCounters
             _ <- ask (countRequests cnt $ saying "a") [("x.", DNS.A), ("y.", DNS.TXT)]
-            _ <- askA (countRequests cnt ignoring) "x."
+            _ <- askA (countRequests cnt ignoring) "flood."
             _ <- askA (countRequests cnt declining) "x."
             messages <- Prometheus.getVectorWith (cnt_messages cnt) Prometheus.getCounter
             questions <- Prometheus.getVectorWith (cnt_questions cnt) Prometheus.getCounter
@@ -193,7 +193,7 @@ stock =
             ignores <- Prometheus.getVectorWith (cnt_ignores cnt) Prometheus.getCounter
             pure $
                 messages == [("udp", 3)]
-                    && questions == [(("x.", "A"), 3), (("y.", "TXT"), 1)]
+                    && questions == [(("x.", "A"), 2), (("y.", "TXT"), 1)]
                     && (sent, rrs) == (1, 1)
                     && ignores == [("test", 1)]
         )

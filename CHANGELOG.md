@@ -80,6 +80,14 @@
 * `MicroDNS.DynamicRegistration`, breaking: `initRuntime` takes a `Listing`,
   which turns `GET /registrations` on, and the `Limits` of the new
   `MicroDNS.RecordStore`.
+* `--dnsRateLimit`, off by default, limits the UDP queries per second of each
+  source prefix (/24 for IPv4, /56 for IPv6), and drops the others. They are
+  counted in `dns_ignores{reason="rate-limited"}` and not logged.
+  `--dnsRateLimitBurst`, `--dnsRateLimitIPv4Prefix`, `--dnsRateLimitIPv6Prefix`
+  and `--dnsRateLimitMaxPrefixes` tune it. The README says what it does not
+  protect from. As a middleware: `limitRate`, in the new `MicroDNS.RateLimit`.
+* Metrics: `dns_questions` leaves out the questions of ignored requests, so that
+  a flood of made-up names that is dropped does not take memory.
 
 ## 0.3.0.0 -- 2026-12-13
 

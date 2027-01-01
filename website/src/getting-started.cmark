@@ -66,6 +66,9 @@ The options are:
 - `--dnsTcp` (optional): also answer DNS over TCP, on the same port. Off by
   default. `--dnsTcpIdleTimeout` (10 seconds) and `--dnsTcpMaxConnections`
   (64) limit its connections, and are refused without it.
+- `--dnsRateLimit` (optional): the UDP queries per second answered for each
+  source prefix (/24 for IPv4, /56 for IPv6); the others are dropped. Off by
+  default, see below.
 - `--dnsApex`: the delegated DNS apex.
 - `--webPort`: the TCP port of the configuration API.
 - `--webBindAddress` (optional): the address the configuration API binds to.
@@ -109,12 +112,23 @@ capabilities (`man 7 capabilities`).
 setcap 'cap_net_bind_service=+ep' /usr/local/bin/microdns
 ```
 
-Also consider rate-limiting incoming and outgoing UDP, as DNS over UDP is
-prone to abuse. An example rate limit, using netfilter:
+DNS over UDP is prone to abuse, because a source address is easily spoofed.
+`--dnsRateLimit 20` answers at most 20 UDP queries per second for each source
+prefix. Choose a rate well above what your busiest resolver sends: someone who
+spoofs the addresses of a resolver uses up its allowance. The
+[README](https://github.com/lucasdicioccio/microdns#limiting-the-rate-of-queries)
+has the other settings and what to expect.
+
+That limit is per prefix. To bound the traffic of all sources together, before
+it reaches microdns, use the firewall. An example, using netfilter:
 
 ```console
 nft add rule inet filter input udp dport 53 limit rate over 10/second drop
 ```
+
+Any flood above that rate also shuts out the legitimate clients, so with
+`--dnsRateLimit` set it much higher, to what the machine and its network can
+take.
 
 ## Where to go next
 

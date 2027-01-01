@@ -56,6 +56,11 @@ data Params
         , dnsTcp :: Bool <?> "also serve DNS over TCP (default: UDP only)"
         , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10; needs --dnsTcp)"
         , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64; needs --dnsTcp)"
+        , dnsRateLimit :: Maybe Int <?> "UDP queries per second answered for each source prefix, the others are dropped (default: no limit)"
+        , dnsRateLimitBurst :: Maybe Int <?> "queries a source prefix may send at once (default: 5 times --dnsRateLimit, which it needs)"
+        , dnsRateLimitIPv4Prefix :: Maybe Int <?> "bits of an IPv4 source prefix (default: 24; needs --dnsRateLimit)"
+        , dnsRateLimitIPv6Prefix :: Maybe Int <?> "bits of an IPv6 source prefix (default: 56; needs --dnsRateLimit)"
+        , dnsRateLimitMaxPrefixes :: Maybe Int <?> "source prefixes remembered at once (default: 10000; needs --dnsRateLimit)"
         , webTokenKeysFile :: Maybe FilePath <?> "public keys (JWK set) that verify the tokens of the web API; needs --webTokenAudience"
         , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
@@ -72,6 +77,11 @@ data Params
         , dnsTcp :: Bool <?> "also serve DNS over TCP (default: UDP only)"
         , dnsTcpIdleTimeout :: Maybe Int <?> "seconds a DNS-over-TCP connection may stay idle (default: 10; needs --dnsTcp)"
         , dnsTcpMaxConnections :: Maybe Int <?> "DNS-over-TCP connections open at once (default: 64; needs --dnsTcp)"
+        , dnsRateLimit :: Maybe Int <?> "UDP queries per second answered for each source prefix, the others are dropped (default: no limit)"
+        , dnsRateLimitBurst :: Maybe Int <?> "queries a source prefix may send at once (default: 5 times --dnsRateLimit, which it needs)"
+        , dnsRateLimitIPv4Prefix :: Maybe Int <?> "bits of an IPv4 source prefix (default: 24; needs --dnsRateLimit)"
+        , dnsRateLimitIPv6Prefix :: Maybe Int <?> "bits of an IPv6 source prefix (default: 56; needs --dnsRateLimit)"
+        , dnsRateLimitMaxPrefixes :: Maybe Int <?> "source prefixes remembered at once (default: 10000; needs --dnsRateLimit)"
         , webTokenKeysFile :: Maybe FilePath <?> "public keys (JWK set) that verify the tokens of the web API; needs --webTokenAudience"
         , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
@@ -143,6 +153,7 @@ mint params = do
 runServer :: Params -> IO ()
 runServer args = do
     tcp <- either die pure $ tcpSettings args
+    limitRate <- maybe (pure id) (fmap MicroDNS.limitRate . MicroDNS.newRateLimiter) =<< either die pure (rateLimitSettings args)
     -- app glueing
     healthRt <- (Prod.alwaysReadyRuntime tracePrint)
     init <- Prod.initialize healthRt
@@ -160,9 +171,12 @@ runServer args = do
     _ <- traverse print configRRs
     let dynamicRecords = MicroDNS.withRecords $ DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime)
     let zoneFileRecords = MicroDNS.withRecords $ pure configRRs
+    -- the queries over the limit are counted but not traced: a flood would
+    -- fill the logs
     let dnsapp =
-            MicroDNS.traceRequests (MicroDNS.tracer dnsrt)
-                . MicroDNS.countRequests (MicroDNS.counters dnsrt)
+            MicroDNS.countRequests (MicroDNS.counters dnsrt)
+                . limitRate
+                . MicroDNS.traceRequests (MicroDNS.tracer dnsrt)
                 . MicroDNS.catchExceptions (MicroDNS.reportException dnsrt)
                 . dynamicRecords
                 . zoneFileRecords
@@ -215,6 +229,31 @@ runServer args = do
       where
         idleTimeout = unHelpful $ dnsTcpIdleTimeout params
         maxConnections = unHelpful $ dnsTcpMaxConnections params
+
+    -- Nothing without --dnsRateLimit; the other settings alone are refused.
+    rateLimitSettings :: Params -> Either String (Maybe MicroDNS.RateLimitSettings)
+    rateLimitSettings params =
+        case unHelpful $ dnsRateLimit params of
+            Just perSecond -> do
+                let defaults = MicroDNS.defaultRateLimitSettings perSecond
+                    settings =
+                        defaults
+                            { MicroDNS.rateLimitBurst = fromMaybe (MicroDNS.rateLimitBurst defaults) burst
+                            , MicroDNS.rateLimitIPv4Prefix = fromMaybe (MicroDNS.rateLimitIPv4Prefix defaults) ipv4Prefix
+                            , MicroDNS.rateLimitIPv6Prefix = fromMaybe (MicroDNS.rateLimitIPv6Prefix defaults) ipv6Prefix
+                            , MicroDNS.rateLimitMaxPrefixes = fromMaybe (MicroDNS.rateLimitMaxPrefixes defaults) maxPrefixes
+                            }
+                either (Left . ("microdns: --dnsRateLimit settings: " <>)) (const $ Right $ Just settings) $
+                    MicroDNS.checkRateLimitSettings settings
+            Nothing
+                | any isJust [burst, ipv4Prefix, ipv6Prefix, maxPrefixes] ->
+                    Left "microdns: the --dnsRateLimit* settings need --dnsRateLimit, queries are not limited without it"
+                | otherwise -> Right Nothing
+      where
+        burst = unHelpful $ dnsRateLimitBurst params
+        ipv4Prefix = unHelpful $ dnsRateLimitIPv4Prefix params
+        ipv6Prefix = unHelpful $ dnsRateLimitIPv6Prefix params
+        maxPrefixes = unHelpful $ dnsRateLimitMaxPrefixes params
 
     apiStatus :: IO Text
     apiStatus = pure "ok"

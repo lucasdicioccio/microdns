@@ -32,6 +32,7 @@ executable microdns
                  , MicroDNS.DAI
                  , MicroDNS.Handler
                  , MicroDNS.Middleware
+                 , MicroDNS.RateLimit
                  , MicroDNS.Runtime
                  , MicroDNS.Server
                  , MicroDNS.MicroZone
@@ -84,6 +85,7 @@ test-suite microdns-test
     other-modules:    ServerSpec
                     , SourcesSpec
                     , MiddlewareSpec
+                    , RateLimitSpec
                     , AuthorizationSpec
                     , RecordStoreSpec
                     , RegistrationSpec
@@ -92,6 +94,7 @@ test-suite microdns-test
                     , MicroDNS.Handler
                     , MicroDNS.IPAddress
                     , MicroDNS.Middleware
+                    , MicroDNS.RateLimit
                     , MicroDNS.RecordStore
                     , MicroDNS.Runtime
                     , MicroDNS.Server

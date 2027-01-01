@@ -12,6 +12,7 @@ module ServerSpec (
     -- * running microdns
     withMicrodnsZone,
     withMicrodnsAuth,
+    runToExit,
     writeSecret,
     freePort,
 
