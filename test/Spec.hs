@@ -17,6 +17,7 @@ import AuthorizationSpec (authorizationChecks)
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.Transport
 import MiddlewareSpec (middlewareChecks)
+import RateLimitSpec (rateLimitChecks)
 import RecordStoreSpec (recordStoreChecks)
 import RegistrationSpec (registrationChecks)
 import ServerSpec (serverChecks)
@@ -99,12 +100,13 @@ main = do
     mapM_ (\name -> putStrLn $ "FAIL: " <> name) transportFailures
     putStrLn $ "OK: " <> show (length transportChecks - length transportFailures) <> "/" <> show (length transportChecks) <> " transport checks"
     middlewareOk <- runChecks "middleware" middlewareChecks
+    rateLimitOk <- runChecks "rate limit" rateLimitChecks
     serverOk <- runChecks "server" serverChecks
     sourcesOk <- runChecks "record source" sourcesChecks
     recordStoreOk <- runChecks "record store" recordStoreChecks
     authorizationOk <- runChecks "authorization" authorizationChecks
     registrationOk <- runChecks "registration" registrationChecks
-    unless (null failures && null transportFailures && middlewareOk && serverOk && sourcesOk && recordStoreOk && authorizationOk && registrationOk) exitFailure
+    unless (null failures && null transportFailures && middlewareOk && rateLimitOk && serverOk && sourcesOk && recordStoreOk && authorizationOk && registrationOk) exitFailure
   where
     runChecks :: String -> [(String, IO Bool)] -> IO Bool
     runChecks kind checks = do

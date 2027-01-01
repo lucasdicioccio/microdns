@@ -110,6 +110,10 @@ app rt challenges records =
   `countRequests` do the logs and the metrics; `observe` and `rewriteResponse`
   are hooks for your own.
 
+`MicroDNS.RateLimit` has `limitRate`, which ignores the queries over a limit per
+source prefix (see
+[Limiting the rate of queries](#limiting-the-rate-of-queries)).
+
 Good to know:
 
 - Middlewares composed with `.` run from the first to the last on a request,
@@ -168,14 +172,52 @@ the right to listen on port 53 even for non-root users using Linux capabilities
 setcap 'cap_net_bind_service=+ep' /usr/local/bin/microdns
 ```
 
-You should also consider rate-limiting incoming/outgoing UDP as UDP-DNS is
-prone to abuse.
+### Limiting the rate of queries
 
-An example rate-limit is, using netfilter.
+DNS over UDP is prone to abuse: a source address is easily spoofed, so a server
+can be made to send its answers to a victim. `--dnsRateLimit 20` answers at
+most 20 UDP queries per second for each source prefix, and drops the others
+without an answer. It is off by default. These settings go with it, and microdns
+refuses to start when given one of them without it, or a value out of range:
+
+- `--dnsRateLimitBurst`: queries a prefix may send at once after a quiet time
+  (5 times the rate by default);
+- `--dnsRateLimitIPv4Prefix` and `--dnsRateLimitIPv6Prefix`: the length of a
+  prefix (24 and 56 by default). An IPv4-mapped IPv6 address counts as its IPv4
+  address;
+- `--dnsRateLimitMaxPrefixes`: prefixes remembered at once (10000 by default, at
+  about 160 bytes each, and a few times that while memory is collected).
+
+Dropped queries are counted in `dns_ignores{reason="rate-limited"}`, and in
+`dns_packets` and `dns_messages`. They are not in the logs, nor in
+`dns_questions`, so that a flood does not fill the disk or the memory with them.
+
+What to expect from it:
+
+- When it remembers as many prefixes as it may, a new one takes the place of the
+  one seen least recently, which starts afresh if it comes back. So a flood from
+  many spoofed prefixes does not use more memory and does not lock new clients
+  out, but its queries are answered: the limit is per prefix, not for the whole
+  server.
+- Someone who spoofs the addresses of a prefix uses up its allowance. If they
+  pick a large resolver, the real queries of that resolver compete with the
+  spoofed ones, and some are dropped. Resolvers retry, but choose a rate well
+  above what your busiest resolver sends.
+- Queries over TCP (`--dnsTcp`) are not limited and take nothing from the
+  allowance: their source address cannot be spoofed as easily, and
+  `--dnsTcpMaxConnections` and `--dnsTcpIdleTimeout` bound the connections.
+
+A limit in the firewall does something else: it protects the whole machine, and
+drops packets before microdns spends time on them. An example, using netfilter:
 
 ```console
 nft add rule inet filter input udp dport 53 limit rate over 10/second drop
 ```
+
+This rule counts every source together, so any flood above its rate also shuts
+out the legitimate clients. With `--dnsRateLimit` to keep each prefix in check,
+set it much higher, to what the machine and its network can take: it then
+bounds the floods that come from many prefixes.
 
 ## Dynamic registration
 
@@ -443,6 +485,5 @@ kitchen-sink serve --srcDir website/src --outDir website/www --servMode DEV --ht
   - remove the deprecated HMAC
 - server/handler
   - switch DNS lib to `dnsext`
-  - rate limiter
 - runtime/app
   - optionally expose a "self SRV record"

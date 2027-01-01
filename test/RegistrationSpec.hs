@@ -4,7 +4,7 @@
 {- | The registration API of the microdns executable over HTTP, with keys and
 tokens made by its own keygen and token commands.
 -}
-module RegistrationSpec (registrationChecks) where
+module RegistrationSpec (registrationChecks, http) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)

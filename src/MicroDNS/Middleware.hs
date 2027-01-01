@@ -122,16 +122,21 @@ traceRequests :: Tracer IO Trace -> Middleware
 traceRequests t =
     observe (runTracer t . HandlingRequest) (\req -> runTracer t . RequestHandled req)
 
-{- | Counts messages and their questions, then responses and their answer
-records, or the reason of an 'Ignore'.
+{- | Counts messages, then their questions, responses and answer records, or
+the reason of an 'Ignore'. The questions of an ignored request are left out:
+each new name asked is a label kept in memory, and whoever floods the server
+chooses the names.
 -}
 countRequests :: Counters -> Middleware
-countRequests cnt = observe countRequest (const countResponse)
+countRequests cnt = observe countRequest $ \req rsp -> countQuestions req rsp >> countResponse rsp
   where
     countRequest :: Request -> IO ()
-    countRequest req = do
+    countRequest req =
         Prometheus.withLabel (cnt_messages cnt) (transportLabel $ requestTransport req) Prometheus.incCounter
-        traverse_ countQuestion $ requestQuestions req
+
+    countQuestions :: Request -> Response -> IO ()
+    countQuestions _ (Ignore _) = pure ()
+    countQuestions req _ = traverse_ countQuestion $ requestQuestions req
 
     countQuestion :: DNS.Question -> IO ()
     countQuestion q = do
