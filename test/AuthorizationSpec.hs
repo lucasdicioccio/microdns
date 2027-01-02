@@ -110,7 +110,7 @@ badGrants =
            , ("unknown type", grantJson [texts "types" ["A", "MX"]])
            , ("type *", grantJson [texts "types" ["*"]])
            , ("no type", grantJson [texts "types" []])
-           , ("unknown action", grantJson [texts "actions" ["set", "enrol"]])
+           , ("unknown action", grantJson [texts "actions" ["set", "rename"]])
            , ("no action", grantJson [texts "actions" []])
            , ("null types", grantJson [("types", Null)])
            ]

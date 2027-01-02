@@ -88,6 +88,18 @@
   protect from. As a middleware: `limitRate`, in the new `MicroDNS.RateLimit`.
 * Metrics: `dns_questions` leaves out the questions of ignored requests, so that
   a flood of made-up names that is dropped does not take memory.
+* A zone where other domains delegate their ACME DNS-01 challenges by `CNAME`, off
+  by default: `--challengeApex`, with `--challengeSigningKeyFile` and
+  `--challengeTokenDays`. `POST /challenges/tenants`, for tokens with the new
+  `enrol` action, makes a tenant: a random name, and a token that only sets and
+  deletes the challenge values of that name, and outlives a restart. Values
+  expire in ten minutes by default and an hour at most, four at a name. The
+  README has an example with certbot, in `examples/`.
+* With `--challengeApex`, no other token nor the HMAC writes in that zone, and
+  `dns_questions` counts its names as one. New metric: `dyn_enrolments{status}`.
+* `MicroDNS.DynamicRegistration`, breaking: `initRuntime` takes an optional
+  `ChallengeZone`, of the new `MicroDNS.Challenge`. `MicroDNS.Middleware` has
+  `countRequestsNamed`.
 
 ## 0.3.0.0 -- 2026-12-13
 

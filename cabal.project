@@ -1,1 +1,7 @@
 packages: .
+
+-- GHC 9.14 needs http-api-data 0.7 (0.6 does not accept its base), which the
+-- bounds of prodapi-web 0.1.0.0 on Hackage exclude. Remove once they are
+-- relaxed there.
+if impl(ghc >= 9.14)
+  allow-newer: prodapi-web:http-api-data

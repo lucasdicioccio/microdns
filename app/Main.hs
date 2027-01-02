@@ -41,6 +41,7 @@ import qualified Text.Megaparsec as Megaparsec
 
 import qualified MicroDNS
 import MicroDNS.Authorization (newAuthenticator)
+import qualified MicroDNS.Challenge as Challenge
 import qualified MicroDNS.DynamicRegistration as DynamicRegistration
 import qualified MicroDNS.RecordStore as RecordStore
 import qualified MicroDNS.Token as Token
@@ -66,6 +67,9 @@ data Params
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
         , maxDynamicRecords :: Maybe Int <?> "dynamic records kept at once, further ones are refused (default: 10000)"
         , debugListRegistrations :: Bool <?> "for debugging: serve GET /registrations, to authorized requests (default: 404)"
+        , challengeApex :: Maybe Text <?> "zone where other domains delegate their ACME DNS-01 challenges (default: none); needs --challengeSigningKeyFile"
+        , challengeSigningKeyFile :: Maybe FilePath <?> "private key (JWK) that signs the tokens of the tenants of --challengeApex, used for nothing else"
+        , challengeTokenDays :: Maybe Int <?> "days until the token of a new tenant expires (default: 3650; needs --challengeApex)"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , zoneFile :: FilePath <?> "zonefile"
@@ -87,6 +91,9 @@ data Params
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
         , maxDynamicRecords :: Maybe Int <?> "dynamic records kept at once, further ones are refused (default: 10000)"
         , debugListRegistrations :: Bool <?> "for debugging: serve GET /registrations, to authorized requests (default: 404)"
+        , challengeApex :: Maybe Text <?> "zone where other domains delegate their ACME DNS-01 challenges (default: none); needs --challengeSigningKeyFile"
+        , challengeSigningKeyFile :: Maybe FilePath <?> "private key (JWK) that signs the tokens of the tenants of --challengeApex, used for nothing else"
+        , challengeTokenDays :: Maybe Int <?> "days until the token of a new tenant expires (default: 3650; needs --challengeApex)"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , certFile :: FilePath <?> "certificate file"
@@ -169,18 +176,20 @@ runServer args = do
     dnsrt <- MicroDNS.initRuntime (bindHost "*" $ dnsBindAddress args) (coerce $ dnsPort args) tcp tracePrint
     (apexes, configRRs) <- loadConfigRRs (MicroDNS.apexFromText $ coerce $ dnsApex args) (coerce zoneFile args)
     _ <- traverse print configRRs
+    challenges <- traverse (challengeHandler apexes configRRs) $ challengeZone appRuntime
     let dynamicRecords = MicroDNS.withRecords $ DynamicRegistration.readRRs (dynamicRegistrationRuntime appRuntime)
     let zoneFileRecords = MicroDNS.withRecords $ pure configRRs
     -- the queries over the limit are counted but not traced: a flood would
     -- fill the logs
     let dnsapp =
-            MicroDNS.countRequests (MicroDNS.counters dnsrt)
+            MicroDNS.countRequestsNamed (maybe id (hideTenant . Challenge.zoneApex) $ challengeZone appRuntime) (MicroDNS.counters dnsrt)
                 . limitRate
                 . MicroDNS.traceRequests (MicroDNS.tracer dnsrt)
                 . MicroDNS.catchExceptions (MicroDNS.reportException dnsrt)
-                . dynamicRecords
-                . zoneFileRecords
-                $ MicroDNS.answerFromRecords apexes
+                $ MicroDNS.tryInOrder
+                    [ fromMaybe MicroDNS.declining challenges
+                    , dynamicRecords . zoneFileRecords $ MicroDNS.answerFromRecords apexes
+                    ]
 
     let dns = MicroDNS.serve dnsrt dnsapp
     let web = runWebApp args webapp
@@ -255,6 +264,23 @@ runServer args = do
         ipv6Prefix = unHelpful $ dnsRateLimitIPv6Prefix params
         maxPrefixes = unHelpful $ dnsRateLimitMaxPrefixes params
 
+    -- A zone below the challenge zone would be hidden by it.
+    challengeHandler :: [MicroDNS.Apex] -> [DNS.ResourceRecord] -> Challenge.ChallengeZone -> IO MicroDNS.Handler
+    challengeHandler apexes records zone = do
+        let apex = Challenge.zoneApex zone
+            name = MicroDNS.apexName apex
+            below = [n | n <- map MicroDNS.apexName apexes, n /= name, MicroDNS.inZone name n]
+        when (not $ null below) $
+            die $ "microdns: --challengeApex " <> Text.unpack name <> " has another zone below it: " <> Text.unpack (Text.unwords below)
+        pure $ Challenge.challengeHandler zone $ Challenge.zoneRecords apex apexes records
+
+    -- One label in the metrics for all the names of the challenge zone: there
+    -- is one per tenant, and anybody can ask for made-up ones.
+    hideTenant :: MicroDNS.Apex -> Text -> Text
+    hideTenant apex fqdn
+        | MicroDNS.inZone (MicroDNS.apexName apex) (Text.toLower fqdn) = "*." <> MicroDNS.apexName apex
+        | otherwise = fqdn
+
     apiStatus :: IO Text
     apiStatus = pure "ok"
 
@@ -270,6 +296,9 @@ type Api = DynamicRegistration.Api
 data Runtime = Runtime
     { dynamicRegistrationRuntime :: DynamicRegistration.Runtime
     }
+
+challengeZone :: Runtime -> Maybe Challenge.ChallengeZone
+challengeZone = DynamicRegistration.challengeZone . dynamicRegistrationRuntime
 
 initRuntime :: Params -> IO Runtime
 initRuntime params = do
@@ -287,12 +316,27 @@ initRuntime params = do
     when (isNothing verifier && isNothing secret) $
         hPutStrLn stderr "microdns: neither --webTokenKeysFile nor --webHmacSecretFile is given, every registration is refused"
     auth <- newAuthenticator verifier secret
+    challenges <- initChallenges verifier
     let listing
             | unHelpful (debugListRegistrations params) = DynamicRegistration.ListingOn
             | otherwise = DynamicRegistration.ListingOff
     Runtime
-        <$> DynamicRegistration.initRuntime tracePrint auth listing RecordStore.defaultLimits{RecordStore.maxRecords = maxRecords} (MicroDNS.apexFromText $ coerce $ dnsApex params)
+        <$> DynamicRegistration.initRuntime tracePrint auth listing RecordStore.defaultLimits{RecordStore.maxRecords = maxRecords} challenges (MicroDNS.apexFromText $ coerce $ dnsApex params)
   where
+    -- Nothing without --challengeApex; the other settings alone are refused.
+    initChallenges verifier =
+        case (unHelpful $ challengeApex params, unHelpful $ challengeSigningKeyFile params, verifier) of
+            (Nothing, Nothing, _) | isNothing (unHelpful $ challengeTokenDays params) -> pure Nothing
+            (Just apex, Just path, Just webVerifier) -> do
+                let days = fromMaybe 3650 $ unHelpful $ challengeTokenDays params
+                when (days < 1 || days > 36500) $ die "microdns: --challengeTokenDays must be from 1 to 36500"
+                key <- either (die . (("microdns: --challengeSigningKeyFile " <> path <> ": ") <>)) pure . Token.parseSigningKey =<< LByteString.readFile path
+                zone <- Challenge.newChallengeZone webVerifier key (fromIntegral days * 86400) apex
+                either (die . ("microdns: --challengeApex: " <>)) (pure . Just) zone
+            (Just _, Just _, Nothing) ->
+                die "microdns: --challengeApex needs --webTokenKeysFile, for the tokens that enrol tenants"
+            _ -> die "microdns: --challengeApex and --challengeSigningKeyFile go together, and --challengeTokenDays needs them"
+
     readSecret path = do
         secret <- ByteString.readFile path
         when (ByteString.null secret) $ die $ "microdns: --webHmacSecretFile " <> path <> " is empty"

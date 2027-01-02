@@ -4,7 +4,23 @@
 {- | The registration API of the microdns executable over HTTP, with keys and
 tokens made by its own keygen and token commands.
 -}
-module RegistrationSpec (registrationChecks, http) where
+module RegistrationSpec (
+    registrationChecks,
+
+    -- * asking the web API
+    Reply,
+    http,
+    bearer,
+    withKeys,
+    token,
+    run,
+
+    -- * checks that say what they got
+    check,
+    expect,
+    status,
+    stopsSaying,
+) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
@@ -322,7 +338,7 @@ startRefusals = withSystemTempDirectory "microdns-test" $ \dir -> do
     let keys name = ["--webTokenKeysFile", dir <> "/" <> name, "--webTokenAudience", "test"]
     and
         <$> traverse
-            (uncurry (stops dir))
+            (uncurry (stopsSaying dir))
             [ ("no key", keys "none")
             , ("not JSON", keys "empty")
             , ("a private key", keys "private.jwk")
@@ -333,19 +349,21 @@ startRefusals = withSystemTempDirectory "microdns-test" $ \dir -> do
             , ("--maxDynamicRecords", ["--maxDynamicRecords", "0"])
             , ("is empty", ["--webHmacSecretFile", dir <> "/empty"])
             ]
-  where
-    stops dir wanted flags = do
-        port <- freePort
-        webPort <- freePort
-        writeFile (dir <> "/zone") "A example.com. 192.0.2.1\n"
-        result <-
-            timeout 10_000_000 . run $
-                ["plain", "--dnsPort", show port, "--dnsApex", "example.com.", "--zoneFile", dir <> "/zone"]
-                    <> ["--webPort", show webPort, "--webBindAddress", "127.0.0.1"]
-                    <> flags
-        check ("stops: " <> wanted) $ case result of
-            Just (code, _, err) -> code /= ExitSuccess && wanted `isInfixOf` err
-            Nothing -> False
+
+-- | Whether microdns refuses to start with some flags, and its words for it.
+stopsSaying :: FilePath -> String -> [String] -> IO Bool
+stopsSaying dir wanted flags = do
+    port <- freePort
+    webPort <- freePort
+    writeFile (dir <> "/zone") "A example.com. 192.0.2.1\nmicrodns:apex deep.sub.example.com.\n"
+    result <-
+        timeout 10_000_000 . run $
+            ["plain", "--dnsPort", show port, "--dnsApex", "example.com.", "--zoneFile", dir <> "/zone"]
+                <> ["--webPort", show webPort, "--webBindAddress", "127.0.0.1"]
+                <> flags
+    check ("stops: " <> wanted <> ", got " <> show result) $ case result of
+        Just (code, _, err) -> code /= ExitSuccess && wanted `isInfixOf` err
+        Nothing -> False
 
 check :: String -> Bool -> IO Bool
 check name ok = do

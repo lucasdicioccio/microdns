@@ -31,7 +31,8 @@ import Servant
 import Servant.Server
 
 import MicroDNS.Authorization
-import MicroDNS.Handler (Apex (..))
+import MicroDNS.Challenge
+import MicroDNS.Handler (Apex (..), apexFromText, apexName, inZone, normalizeName)
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.RecordStore (Limits, Seconds, Store, StoreError (..))
 import qualified MicroDNS.RecordStore as Store
@@ -49,6 +50,7 @@ type Api =
         :<|> DeleteSetApi "aaaa"
         :<|> DeleteValueApi "aaaa"
         :<|> ListRegistrationsApi
+        :<|> EnrolApi
 
 type DNSLeafName = Text
 
@@ -133,6 +135,14 @@ type ListRegistrationsApi =
         :> Header "x-microdns-hmac" ChallengeAttempt
         :> Get '[JSON] Registrations
 
+type EnrolApi =
+    Summary "makes a tenant of the ACME challenge zone"
+        :> "challenges"
+        :> "tenants"
+        :> Header "Authorization" Text
+        :> Header "x-microdns-hmac" ChallengeAttempt
+        :> Post '[JSON] (Headers '[Header "Cache-Control" Text] EnrolmentResult)
+
 type ChallengeAttempt = Text
 
 data AutoRegistrationResult
@@ -151,6 +161,21 @@ newtype DeletionResult
     deriving (Show, Generic)
 instance ToJSON DeletionResult
 
+{- | The name to delegate to, its leaf and apex for the @/register/txt@ routes,
+and the token for them, until a date in seconds since 1970. No 'Show': it has
+the token.
+-}
+data EnrolmentResult
+    = EnrolmentResult
+    { name :: Text
+    , leaf :: DNSLeafName
+    , apex :: Text
+    , token :: Text
+    , expires :: Integer
+    }
+    deriving (Generic)
+instance ToJSON EnrolmentResult
+
 data RegistrationFailedReason
     = AuthError Method AuthError
     | ProxiedError
@@ -162,6 +187,10 @@ data RegistrationFailedReason
     | LifetimeError
     | StoreFull StoreError
     | ListingDisabled
+    | -- | not what an ACME challenge looks like, in the challenge zone
+      NotAChallenge
+    | ChallengesDisabled
+    | SigningError
     deriving (Show)
 
 data Registrations
@@ -176,12 +205,15 @@ data Trace
     | RegistrationFailed RegistrationFailedReason
     | DeletionSuccess Authority DNSLeafName RecordType Int
     | DeletionFailed RegistrationFailedReason
+    | EnrolmentSuccess Authority DNSLeafName
+    | EnrolmentFailed RegistrationFailedReason
     deriving (Show)
 
 data Counters
     = Counters
     { cnt_registrations :: Prometheus.Vector Text Prometheus.Counter
     , cnt_deletions :: Prometheus.Vector Text Prometheus.Counter
+    , cnt_enrolments :: Prometheus.Vector Text Prometheus.Counter
     , cnt_records :: Prometheus.Gauge
     , cnt_auth :: Prometheus.Vector (Text, Text) Prometheus.Counter
     }
@@ -198,6 +230,11 @@ initCounters =
             ( Prometheus.vector
                 "status"
                 (Prometheus.counter (Prometheus.Info "dyn_deletions" "number of requests to delete DNS registrations"))
+            )
+        <*> Prometheus.register
+            ( Prometheus.vector
+                "status"
+                (Prometheus.counter (Prometheus.Info "dyn_enrolments" "number of requests to make a tenant of the ACME challenge zone"))
             )
         <*> Prometheus.register
             (Prometheus.gauge (Prometheus.Info "dyn_records" "number of DNS records"))
@@ -220,21 +257,26 @@ data Runtime = Runtime
     , store :: IORef Store
     , tracer :: Tracer IO Trace
     , background :: BackgroundVal ()
+    , challengeZone :: Maybe ChallengeZone
+    -- ^ the names in it have their own tokens, store and limits
     }
 
-initRuntime :: Tracer IO Trace -> Authenticator -> Listing -> Limits -> Apex -> IO Runtime
-initRuntime tracer auth listing limits apex = do
+initRuntime :: Tracer IO Trace -> Authenticator -> Listing -> Limits -> Maybe ChallengeZone -> Apex -> IO Runtime
+initRuntime tracer auth listing limits challenges apex = do
     counters <- initCounters
     store <- newIORef Store.emptyStore
-    bkg <- backgroundLoop Tracer.silent () (sweepStore counters store) 5000000
-    pure $ Runtime apex listing auth counters limits store tracer bkg
+    bkg <- backgroundLoop Tracer.silent () (sweepStores counters $ store : maybe [] (pure . zoneStore) challenges) 5000000
+    pure $ Runtime apex listing auth counters limits store tracer bkg challenges
   where
     -- frees the memory of expired records, which are not read anyway
-    sweepStore counters store = do
+    sweepStores counters stores = do
         date <- Store.now
-        count <- atomicModifyIORef' store $ \old ->
+        counts <- traverse (sweepStore date) stores
+        Prometheus.setGauge (cnt_records counters) $ fromIntegral $ sum counts
+
+    sweepStore date store =
+        atomicModifyIORef' store $ \old ->
             let swept = Store.sweep date old in (swept, Store.size swept)
-        Prometheus.setGauge (cnt_records counters) $ fromIntegral count
 
 readRRs :: Runtime -> IO [DNS.ResourceRecord]
 readRRs rt = Store.records <$> Store.now <*> readIORef (store rt)
@@ -252,6 +294,7 @@ handleDynamicRegistration runtime =
         :<|> handleDeleteSet runtime AAAA
         :<|> handleDeleteValue runtime AAAA
         :<|> handleListRegistrations runtime
+        :<|> handleEnrol runtime
 
 handleAutoRegister :: Runtime -> DNSLeafName -> Maybe Text -> Maybe Text -> Maybe Text -> SockAddr -> Maybe Text -> Maybe Text -> Maybe ChallengeAttempt -> Handler AutoRegistrationResult
 handleAutoRegister rt _ _ _ _ _ (Just _) _ _ =
@@ -320,26 +363,52 @@ parseLifetime txt
         Just $ fromIntegral seconds
     | otherwise = Nothing
 
+-- | Where the records of a name are, and on which conditions.
+data Target = Target
+    { targetAuthenticator :: Authenticator
+    , targetStore :: IORef Store
+    , targetLimits :: Limits
+    , targetLifetime :: Maybe Seconds -> Maybe (Maybe Seconds)
+    -- ^ the lifetime of a record, from the one asked, unless it is refused
+    , targetAccepts :: DNS.RData -> Bool
+    }
+
+{- | Decided by the whole name, however it is split between leaf and apex: no
+other token, nor the HMAC, touches the names of the challenge zone.
+-}
+targetOf :: Runtime -> Maybe Text -> DNSLeafName -> Target
+targetOf rt apex leaf =
+    case challengeZone rt of
+        Just zone
+            | inZone (apexName $ zoneApex zone) fullName ->
+                Target (zoneAuthenticator zone) (zoneStore zone) challengeLimits (fmap Just . challengeLifetime) validChallenge
+        _ -> Target (authenticator rt) (store rt) (limits rt) Just (const True)
+  where
+    fullName = normalizeName $ Text.encodeUtf8 leaf <> "." <> getApex (maybe (dnsApex rt) apexFromText apex)
+
 {- | Authorizes a registration, then checks its leaf, its value ('Nothing' when
 it is not an address) and its options, then stores it.
 -}
 register :: Runtime -> Credentials -> RecordType -> Maybe Text -> DNSLeafName -> Options -> Maybe DNS.RData -> Handler ()
 register rt creds typ apex leaf options value = do
-    auth <- authorized rt Registering creds =<< liftIO (authorizeSet (authenticator rt) (dnsApex rt) creds typ apex leaf)
+    auth <- authorized rt Registering creds =<< liftIO (authorizeSet (targetAuthenticator target) (dnsApex rt) creds typ apex leaf)
     rejectInvalidLeaf rt leaf
     rdata <- orFail IPParsingError err400 value
+    _ <- orFail NotAChallenge err400{errBody = "bad-challenge"} $ if targetAccepts target rdata then Just () else Nothing
     appending <- orFail ModeError err400{errBody = "bad-mode"} $ parseAppending $ optionMode options
-    lifetime <- orFail LifetimeError err400{errBody = "bad-lifetime"} $ traverse parseLifetime $ optionLifetime options
+    lifetime <- orFail LifetimeError err400{errBody = "bad-lifetime"} $ targetLifetime target =<< traverse parseLifetime (optionLifetime options)
     date <- liftIO Store.now
     (record, update) <- orFail RecordTypeError err500 $ setRecord auth appending ((date +) <$> lifetime) rdata
-    stored <- liftIO $ atomicModifyIORef' (store rt) $ \old ->
-        either (\err -> (old, Left err)) (\new -> (new, Right ())) $ update (limits rt) date old
+    stored <- liftIO $ atomicModifyIORef' (targetStore target) $ \old ->
+        either (\err -> (old, Left err)) (\new -> (new, Right ())) $ update (targetLimits target) date old
     case stored of
         Left err -> failRequest rt Registering "error" (StoreFull err) err503{errBody = storeErrorLabel err}
         Right () -> liftIO $ do
             Prometheus.withLabel (cnt_registrations $ counters rt) "success" Prometheus.incCounter
             runTracer (tracer rt) $ RegistrationSuccess (authorizedBy auth) record
   where
+    target = targetOf rt apex leaf
+
     orFail reason err = maybe (failRequest rt Registering "error" reason err) pure
 
     storeErrorLabel TooManyRecords = "too-many-records"
@@ -350,14 +419,37 @@ that value, or the whole set without one.
 -}
 unregister :: Runtime -> Credentials -> RecordType -> Maybe Text -> DNSLeafName -> Maybe (Maybe DNS.RData) -> Handler DeletionResult
 unregister rt creds typ apex leaf value = do
-    auth <- authorized rt Deleting creds =<< liftIO (authorizeDelete (authenticator rt) (dnsApex rt) creds typ apex leaf)
+    auth <- authorized rt Deleting creds =<< liftIO (authorizeDelete (targetAuthenticator target) (dnsApex rt) creds typ apex leaf)
     rdata <- maybe (failRequest rt Deleting "error" IPParsingError err400) pure $ sequenceA value
     liftIO $ do
         date <- Store.now
-        count <- atomicModifyIORef' (store rt) $ deleteRecords auth rdata date
+        count <- atomicModifyIORef' (targetStore target) $ deleteRecords auth rdata date
         Prometheus.withLabel (cnt_deletions $ counters rt) "success" Prometheus.incCounter
         runTracer (tracer rt) $ DeletionSuccess (authorizedBy auth) leaf typ count
         pure $ DeletionResult count
+  where
+    target = targetOf rt apex leaf
+
+-- | Answers 404 without a challenge zone, before looking at the credentials.
+handleEnrol :: Runtime -> Maybe Text -> Maybe ChallengeAttempt -> Handler (Headers '[Header "Cache-Control" Text] EnrolmentResult)
+handleEnrol rt authorization hmac = do
+    zone <- maybe (failRequest rt Enrolling "disabled" ChallengesDisabled err404{errBody = "challenges-disabled"}) pure $ challengeZone rt
+    let creds = Credentials authorization hmac
+    drawn <- liftIO newTenantLeaf
+    auth <- authorized rt Enrolling creds =<< liftIO (authorizeEnrol (authenticator rt) (zoneApex zone) creds drawn)
+    tenant <- either (const $ failRequest rt Enrolling "error" SigningError err500) pure =<< liftIO (issueTenant zone auth)
+    liftIO $ do
+        Prometheus.withLabel (cnt_enrolments $ counters rt) "success" Prometheus.incCounter
+        runTracer (tracer rt) $ EnrolmentSuccess (authorizedBy auth) drawn
+    pure $
+        addHeader "no-store" $
+            EnrolmentResult
+                { name = tenantName tenant
+                , leaf = tenantLeaf tenant
+                , apex = Text.decodeUtf8 $ getApex $ zoneApex zone
+                , token = tenantToken tenant
+                , expires = floor $ tenantTokenExpiry tenant
+                }
 
 {- | Without 'ListingOn', always the same 404. The credentials are not looked at,
 so the answer does not tell whether they are good, and a single-use token is
@@ -402,7 +494,7 @@ authorized rt operation creds result = do
             }
 
 -- | What a failure is counted and traced as; listing counts as registering.
-data Operation = Registering | Deleting
+data Operation = Registering | Deleting | Enrolling
 
 failRequest :: Runtime -> Operation -> Text -> RegistrationFailedReason -> ServerError -> Handler a
 failRequest rt operation status reason err = do
@@ -414,6 +506,7 @@ failRequest rt operation status reason err = do
     (counter, failed) = case operation of
         Registering -> (cnt_registrations, RegistrationFailed)
         Deleting -> (cnt_deletions, DeletionFailed)
+        Enrolling -> (cnt_enrolments, EnrolmentFailed)
 
 {- | A leaf may start with the wildcard label @*@ (e.g., @*@ or @*.tun@), which
 then answers for any name below it with no more specific record.  A @*@

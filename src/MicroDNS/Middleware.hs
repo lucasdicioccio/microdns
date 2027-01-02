@@ -20,6 +20,7 @@ module MicroDNS.Middleware (
     observe,
     traceRequests,
     countRequests,
+    countRequestsNamed,
     rewriteResponse,
 ) where
 
@@ -128,7 +129,13 @@ each new name asked is a label kept in memory, and whoever floods the server
 chooses the names.
 -}
 countRequests :: Counters -> Middleware
-countRequests cnt = observe countRequest $ \req rsp -> countQuestions req rsp >> countResponse rsp
+countRequests = countRequestsNamed id
+
+{- | The same, with the questions counted under another name: for a zone with more
+names than there should be labels.
+-}
+countRequestsNamed :: (Text.Text -> Text.Text) -> Counters -> Middleware
+countRequestsNamed rename cnt = observe countRequest $ \req rsp -> countQuestions req rsp >> countResponse rsp
   where
     countRequest :: Request -> IO ()
     countRequest req =
@@ -140,7 +147,7 @@ countRequests cnt = observe countRequest $ \req rsp -> countQuestions req rsp >>
 
     countQuestion :: DNS.Question -> IO ()
     countQuestion q = do
-        let fqdn = Text.decodeUtf8With Text.lenientDecode $ DNS.qname q
+        let fqdn = rename $ Text.decodeUtf8With Text.lenientDecode $ DNS.qname q
         let qtype = Text.pack $ show $ DNS.qtype q
         Prometheus.withLabel (cnt_questions cnt) (fqdn, qtype) Prometheus.incCounter
 

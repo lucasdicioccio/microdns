@@ -28,6 +28,8 @@ module MicroDNS.Token (
     parseSigningKey,
     generateSigningKey,
     publicKeySet,
+    verificationKeysOf,
+    trusts,
 
     -- * tokens
     Audience,
@@ -100,7 +102,12 @@ data RecordType = A | AAAA | TXT
     deriving (Show, Eq, Ord, Enum, Bounded)
 
 -- | What may be done to a record.
-data Action = Set | Delete | List
+data Action
+    = Set
+    | Delete
+    | List
+    | -- | make tenants of the challenge zone ("MicroDNS.Challenge")
+      Enrol
     deriving (Show, Eq, Ord, Enum, Bounded)
 
 data NamePattern
@@ -255,6 +262,16 @@ generateSigningKey = do
 -- | The public half of a key, as the JWK set that 'parseVerificationKeys' reads.
 publicKeySet :: JOSE.JWK -> Maybe JOSE.JWKSet
 publicKeySet key = JOSE.JWKSet . pure <$> view JOSE.asPublicKey key
+
+-- | The public half of a key, to verify what it signs.
+verificationKeysOf :: JOSE.JWK -> Maybe VerificationKeys
+verificationKeysOf key = VerificationKeys . pure <$> view JOSE.asPublicKey key
+
+-- | Whether the public half of a key is among some keys, whatever its name.
+trusts :: VerificationKeys -> JOSE.JWK -> Bool
+trusts (VerificationKeys keys) key = publicMaterial key `elem` map publicMaterial keys
+  where
+    publicMaterial k = view JOSE.asPublicKey $ view JOSE.jwkMaterial k
 
 type Audience = Text
 
