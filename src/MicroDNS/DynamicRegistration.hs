@@ -6,6 +6,7 @@
 
 module MicroDNS.DynamicRegistration where
 
+import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (ToJSON)
 import Data.Char (isDigit)
@@ -160,6 +161,7 @@ data RegistrationFailedReason
     | ModeError
     | LifetimeError
     | StoreFull StoreError
+    | ListingDisabled
     deriving (Show)
 
 data Registrations
@@ -205,8 +207,13 @@ initCounters =
                 (Prometheus.counter (Prometheus.Info "dyn_auth" "number of registration API requests authorized, or refused and why"))
             )
 
+-- | Whether @GET /registrations@ shows records, a debugging help.
+data Listing = ListingOff | ListingOn
+    deriving (Eq, Show)
+
 data Runtime = Runtime
     { dnsApex :: Apex
+    , listing :: Listing
     , authenticator :: Authenticator
     , counters :: Counters
     , limits :: Limits
@@ -215,12 +222,12 @@ data Runtime = Runtime
     , background :: BackgroundVal ()
     }
 
-initRuntime :: Tracer IO Trace -> Authenticator -> Limits -> Apex -> IO Runtime
-initRuntime tracer auth limits apex = do
+initRuntime :: Tracer IO Trace -> Authenticator -> Listing -> Limits -> Apex -> IO Runtime
+initRuntime tracer auth listing limits apex = do
     counters <- initCounters
     store <- newIORef Store.emptyStore
     bkg <- backgroundLoop Tracer.silent () (sweepStore counters store) 5000000
-    pure $ Runtime apex auth counters limits store tracer bkg
+    pure $ Runtime apex listing auth counters limits store tracer bkg
   where
     -- frees the memory of expired records, which are not read anyway
     sweepStore counters store = do
@@ -352,8 +359,14 @@ unregister rt creds typ apex leaf value = do
         runTracer (tracer rt) $ DeletionSuccess (authorizedBy auth) leaf typ count
         pure $ DeletionResult count
 
+{- | Without 'ListingOn', always the same 404. The credentials are not looked at,
+so the answer does not tell whether they are good, and a single-use token is
+not used up.
+-}
 handleListRegistrations :: Runtime -> Maybe Text -> Maybe ChallengeAttempt -> Handler Registrations
 handleListRegistrations rt authorization hmac = do
+    when (listing rt == ListingOff) $
+        failRequest rt Registering "listing-disabled" ListingDisabled err404{errBody = "listing-disabled"}
     let creds = Credentials authorization hmac
     auth <- authorized rt Registering creds =<< liftIO (authorizeList (authenticator rt) creds)
     Registrations . map show . listRecords auth <$> liftIO (readRRs rt)

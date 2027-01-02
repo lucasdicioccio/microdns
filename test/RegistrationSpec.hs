@@ -32,6 +32,7 @@ registrationChecks :: [(String, IO Bool)]
 registrationChecks =
     [ ("tokens over HTTP: every route, allowed and refused", tokensOnly)
     , ("tokens and the HMAC side by side", bothMethods)
+    , ("without --debugListRegistrations the listing is a 404 for everyone", listingOff)
     , ("two TXT values at one name, deleted one by one, and refused deletes", deletions)
     , ("registrations with a lifetime expire", lifetimes)
     , ("registrations over --maxDynamicRecords are refused", bounded)
@@ -76,7 +77,7 @@ tokensOnly :: IO Bool
 tokensOnly = do
     port <- freePort
     webPort <- freePort
-    withMicrodnsAuth withKeys ["A example.com. 192.0.2.1"] webPort port [] $ \dir mdns -> do
+    withMicrodnsAuth withKeys ["A example.com. 192.0.2.1"] webPort port ["--debugListRegistrations"] $ \dir mdns -> do
         up <- untilJust mdns $ http webPort "GET" "/registrations" []
         home <- token dir ["--grant", homeGrant]
         lister <- token dir ["--grant", listGrant]
@@ -133,6 +134,41 @@ tokensOnly = do
         traced <- check "refusals are in the logs" $ "NotCovered" `ByteString.isInfixOf` logs
         pure $ and $ results <> counted <> [silent, traced]
 
+-- | The same answer whatever the credentials, before and after a record.
+listingOff :: IO Bool
+listingOff = do
+    port <- freePort
+    webPort <- freePort
+    withMicrodnsAuth (\dir -> (<>) <$> withKeys dir <*> writeSecret dir) [] webPort port [] $ \dir mdns -> do
+        _ <- untilJust mdns $ http webPort "GET" "/metrics" []
+        once <- token dir ["--grant", bothGrant, "--singleUse"]
+        reader <- token dir ["--grant", readerGrant]
+        home <- token dir ["--grant", homeGrant]
+        let hmac message = [("x-microdns-hmac", Base16.encode $ SHA256.hmac "unsafe" message)]
+            attempts =
+                [ ("no credentials", [])
+                , ("a good token", bearer reader)
+                , ("a single-use token", bearer once)
+                , ("a token that may not list", bearer home)
+                , ("not a token", bearer "x")
+                , ("a good HMAC", hmac "GET /registrations")
+                , ("a wrong HMAC", hmac "home")
+                ]
+            hidden what =
+                traverse
+                    (\(name, headers) -> expect ("list " <> what <> ", " <> name) (404, "listing-disabled") =<< http webPort "GET" "/registrations" headers)
+                    attempts
+        before <- hidden "without records"
+        registered <- status "the single-use token was not used up" 200 =<< http webPort "POST" "/register/a/home/192.0.2.7" (bearer once)
+        after <- hidden "with a record"
+        metrics <- maybe "" snd <$> http webPort "GET" "/metrics" []
+        counted <- check "metric" $ "dyn_registrations{status=\"listing-disabled\"} 14" `ByteString.isInfixOf` metrics
+        logs <- ByteString.readFile $ dir <> "/log"
+        traced <- check "traced" $ "ListingDisabled" `ByteString.isInfixOf` logs
+        pure $ and $ [registered, counted, traced] <> before <> after
+  where
+    bothGrant = "{\"apex\":\"example.com.\",\"name\":{\"exact\":\"home\"},\"types\":[\"A\"],\"actions\":[\"set\",\"list\"]}"
+
 challengeGrant, readerGrant :: String
 challengeGrant = "{\"apex\":\"example.com.\",\"name\":{\"exact\":\"_acme-challenge\"},\"types\":[\"TXT\"],\"actions\":[\"set\",\"delete\"]}"
 readerGrant = "{\"apex\":\"example.com.\",\"name\":{\"suffix\":\"@\"},\"types\":[\"A\",\"AAAA\",\"TXT\"],\"actions\":[\"list\"]}"
@@ -187,7 +223,7 @@ lifetimes :: IO Bool
 lifetimes = do
     port <- freePort
     webPort <- freePort
-    withMicrodnsAuth withKeys [] webPort port [] $ \dir mdns -> do
+    withMicrodnsAuth withKeys [] webPort port ["--debugListRegistrations"] $ \dir mdns -> do
         _ <- untilJust mdns $ http webPort "GET" "/registrations" []
         acme <- token dir ["--grant", challengeGrant]
         reader <- token dir ["--grant", readerGrant]
@@ -234,7 +270,7 @@ bothMethods :: IO Bool
 bothMethods = do
     port <- freePort
     webPort <- freePort
-    withMicrodnsAuth (\dir -> (<>) <$> withKeys dir <*> writeSecret dir) [] webPort port [] $ \dir mdns -> do
+    withMicrodnsAuth (\dir -> (<>) <$> withKeys dir <*> writeSecret dir) [] webPort port ["--debugListRegistrations"] $ \dir mdns -> do
         up <- untilJust mdns $ http webPort "GET" "/registrations" []
         home <- token dir ["--grant", homeGrant]
         let hmac message = [("x-microdns-hmac", Base16.encode $ SHA256.hmac "unsafe" message)]
@@ -247,6 +283,7 @@ bothMethods = do
                 , status "a, token" 200 =<< http webPort "POST" "/register/a/home/192.0.2.8" (bearer home)
                 , answer port "the token's" "home.example.com." DNS.A [DNS.RD_A "192.0.2.8"]
                 , expect "a refused token with a good HMAC" (401, "malformed") =<< http webPort "POST" "/register/a/any/192.0.2.8" (bearer "x" <> hmac "any")
+                , expect "list, wrong HMAC" (403, "bad-hmac") =<< http webPort "GET" "/registrations" (hmac "any")
                 , listed "any.example.com." [] =<< http webPort "GET" "/registrations" (hmac "GET /registrations")
                 , do
                     logs <- ByteString.readFile $ dir <> "/log"

@@ -48,9 +48,11 @@
 * The `x-microdns-hmac` header is deprecated, and will be removed in a later
   release. It works as before with `--webHmacSecretFile`, which is now optional,
   and refuses to be an empty file. The README says how to move to tokens.
-* `GET /registrations`, breaking: it was open to anyone, and now needs a token
-  with the `list` action, which shows the records its grants cover, or the HMAC
-  of the text `GET /registrations`.
+* `GET /registrations`, breaking: it was open to anyone, and is now off by
+  default: it answers 404 (`listing-disabled`) whatever the credentials. Start
+  microdns with the new `--debugListRegistrations` to keep using it.
+  It then needs a token with the `list` action, which shows the records its
+  grants cover, or the HMAC of the text `GET /registrations`.
 * Metrics: new `dyn_auth{method,outcome}`. `dyn_registrations{status="success"}`
   counts all the registrations, not only those of `/register/auto`, and a
   request to that route without credentials is an `auth-error`, no longer an
@@ -72,9 +74,12 @@
   set holds 32 values at most: further registrations get a 503. There was no
   bound before.
 * `GET /registrations` lists records by name and type; it was the latest first.
-* Metrics: new `dyn_deletions{status}`.
-* `MicroDNS.DynamicRegistration`, breaking: `initRuntime` takes the `Limits` of
-  the new `MicroDNS.RecordStore`.
+* Metrics: new `dyn_deletions{status}`, and
+  `dyn_registrations{status="listing-disabled"}` for requests to
+  `GET /registrations` while it is off.
+* `MicroDNS.DynamicRegistration`, breaking: `initRuntime` takes a `Listing`,
+  which turns `GET /registrations` on, and the `Limits` of the new
+  `MicroDNS.RecordStore`.
 
 ## 0.3.0.0 -- 2026-12-13
 

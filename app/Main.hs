@@ -60,6 +60,7 @@ data Params
         , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
         , maxDynamicRecords :: Maybe Int <?> "dynamic records kept at once, further ones are refused (default: 10000)"
+        , debugListRegistrations :: Bool <?> "for debugging: serve GET /registrations, to authorized requests (default: 404)"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , zoneFile :: FilePath <?> "zonefile"
@@ -75,6 +76,7 @@ data Params
         , webTokenAudience :: Maybe Text <?> "audience (aud) that tokens must name; needs --webTokenKeysFile"
         , webHmacSecretFile :: Maybe FilePath <?> "deprecated, use tokens: shared secret file for hmac"
         , maxDynamicRecords :: Maybe Int <?> "dynamic records kept at once, further ones are refused (default: 10000)"
+        , debugListRegistrations :: Bool <?> "for debugging: serve GET /registrations, to authorized requests (default: 404)"
         , webPort :: Int <?> "web console port number"
         , webBindAddress :: Maybe Text <?> "address the web API binds to (default: *4, every IPv4 address)"
         , certFile :: FilePath <?> "certificate file"
@@ -246,8 +248,11 @@ initRuntime params = do
     when (isNothing verifier && isNothing secret) $
         hPutStrLn stderr "microdns: neither --webTokenKeysFile nor --webHmacSecretFile is given, every registration is refused"
     auth <- newAuthenticator verifier secret
+    let listing
+            | unHelpful (debugListRegistrations params) = DynamicRegistration.ListingOn
+            | otherwise = DynamicRegistration.ListingOff
     Runtime
-        <$> DynamicRegistration.initRuntime tracePrint auth RecordStore.defaultLimits{RecordStore.maxRecords = maxRecords} (MicroDNS.apexFromText $ coerce $ dnsApex params)
+        <$> DynamicRegistration.initRuntime tracePrint auth listing RecordStore.defaultLimits{RecordStore.maxRecords = maxRecords} (MicroDNS.apexFromText $ coerce $ dnsApex params)
   where
     readSecret path = do
         secret <- ByteString.readFile path
