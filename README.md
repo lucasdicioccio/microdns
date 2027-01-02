@@ -330,8 +330,9 @@ A grant has these four fields and no other:
   wildcards below it;
 - `types`: some of `A`, `AAAA` and `TXT`;
 - `actions`: some of `set` (`POST` on the `/register` routes), `delete`
-  (`DELETE` on them) and `list` (`GET /registrations`, which only shows the
-  records covered, and needs `--debugListRegistrations`).
+  (`DELETE` on them), `list` (`GET /registrations`, which only shows the
+  records covered, and needs `--debugListRegistrations`) and `enrol`
+  (`POST /challenges/tenants`, which needs `--challengeApex`, see below).
 
 One grant has to cover the whole request, and the request only changes records
 of its own name and type, even when the grant covers more. With a token, a name is made of letters, digits, `-` and `_`.
@@ -384,6 +385,119 @@ To move:
    with the `list` action, and microdns `--debugListRegistrations`;
 3. when `dyn_auth{method="hmac"}` no longer moves, remove `--webHmacSecretFile`.
    Without `--debugListRegistrations`, requests to list are not counted there.
+
+### Answering ACME challenges for other domains
+
+microdns can be the place where domains hosted elsewhere delegate their ACME
+DNS-01 challenges, so that whoever renews a certificate needs no credentials for
+the real DNS provider (the model of
+[acme-dns](https://github.com/joohoi/acme-dns)). Each tenant gets a random name
+in a zone for that, and a token that can do one thing: set and delete the
+challenge values (`TXT`) of that name. microdns does not talk to Let's Encrypt
+itself and issues no certificate.
+
+It is off by default. To run it, make a second key pair and name a zone:
+
+```console
+microdns keygen --privateKeyFile challenge.jwk --publicKeysFile challenge.jwks
+microdns tls --dnsApex example.com. \
+  --webTokenKeysFile public.jwks --webTokenAudience ns1.example.com \
+  --challengeApex challenges.example.com. --challengeSigningKeyFile challenge.jwk ...
+```
+
+- `--challengeSigningKeyFile` is the private key that signs the tokens of the
+  tenants, and the only private key that microdns reads. It is trusted for the
+  names of the challenge zone and nothing else; microdns refuses to start when it
+  is one of `--webTokenKeysFile`. Keep it: with the same key, names and tokens
+  work after a restart. With another one every tenant has to enrol again.
+- `--challengeTokenDays` is how long the token of a new tenant is valid (3650
+  days by default).
+
+When `--challengeApex` is below a zone that microdns already serves, no DNS
+record is needed. Otherwise delegate it to microdns as any zone, and give it
+its `NS` in the zone file, under `microdns:apex challenges.example.com.`.
+
+#### Enrolling a tenant
+
+Enrolling wants a token with the `enrol` action on the challenge zone. Keep one
+for yourself, or hand out one that works once (`--singleUse`):
+
+```console
+microdns token --privateKeyFile private.jwk --audience ns1.example.com --singleUse \
+  --grant '{"apex":"challenges.example.com.","name":{"suffix":"@"},"types":["TXT"],"actions":["enrol"]}'
+curl -X POST -H "Authorization: Bearer $enroller" https://ns1.example.com:3333/challenges/tenants
+```
+
+The answer has the `name` to delegate to, its `leaf` and `apex`, the `token`, and
+when the token `expires` (in seconds since 1970). The name is drawn by microdns:
+nobody can ask for a given one. The answer is shown once, microdns keeps nothing.
+
+The owner of the domain then adds this record at their usual DNS provider, once
+and for all. It also serves for `*.example.org`:
+
+```
+_acme-challenge.example.org. CNAME 5f0c...e1.challenges.example.com.
+```
+
+Use one tenant per domain.
+
+#### Getting a certificate
+
+The token works on the usual routes, for its name only:
+
+- `POST /register/txt/:leaf/:value?apex=challenges.example.com.&mode=append`
+- `DELETE /register/txt/:leaf/:value?apex=challenges.example.com.`
+
+Use `mode=append`: a certificate for a domain and its wildcard needs two values at
+the same name, and without it the second replaces the first. In this zone:
+
+- a value has to be an ACME one, 43 characters of base64url (`bad-challenge`
+  otherwise);
+- a value is gone after ten minutes, or after the `lifetime` asked, of an hour at
+  most (`bad-lifetime` above that);
+- a name has four values at most (`too-many-values`), and the zone 10000. They
+  do not count in `--maxDynamicRecords`, and `GET /registrations` does not show
+  them;
+- answers, and the absence of one, are cached for ten seconds at most.
+
+For [certbot](https://certbot.eff.org),
+[`examples/certbot-hook.sh`](https://github.com/lucasdicioccio/microdns/blob/main/examples/certbot-hook.sh)
+does both calls. Put the answer of the enrolment in
+`/etc/microdns-tenants/example.org`, readable by root only:
+
+```
+url=https://ns1.example.com:3333
+leaf=5f0c...e1
+apex=challenges.example.com.
+token=...
+```
+
+then:
+
+```console
+certbot certonly --manual --preferred-challenges dns \
+  --manual-auth-hook '/usr/local/bin/certbot-hook.sh add' \
+  --manual-cleanup-hook '/usr/local/bin/certbot-hook.sh remove' \
+  -d example.org -d '*.example.org'
+```
+
+certbot remembers the hooks for the renewals. Clients made for acme-dns do not
+work: there is no `/update` endpoint.
+
+#### Who can do what
+
+- No other token writes in the challenge zone, not even one for every name of the
+  zone around it, nor does the HMAC.
+- Whoever has the token of a tenant can get certificates for the domains that
+  delegate to its name. One token cannot be revoked: enrol again and change the
+  `CNAME`, which makes the old name useless, or change the signing key, which
+  ends every token.
+- Whoever runs microdns, or has the signing key, can get certificates for every
+  domain that delegates to it. A domain can narrow this to its own ACME account
+  with a `CAA` record that has an `accounturi`
+  ([RFC 8657](https://datatracker.ietf.org/doc/html/rfc8657)).
+- `dyn_enrolments` counts the requests to enrol by `status`. `dns_questions`
+  counts all the names of the zone as one, `*.challenges.example.com.`.
 
 ## MicroZone Files
 
@@ -463,6 +577,16 @@ address, `*` both). For instance
 `--webBindAddress 127.0.0.1` keeps the API off the network, and binding DNS
 on the public address avoids colliding with `systemd-resolved`'s stub on
 `127.0.0.53:53`.
+
+## Tests
+
+`cabal test` runs everything but an ACME order from end to end, which needs
+[Pebble](https://github.com/letsencrypt/pebble), certbot, `curl` and `openssl`. It
+says so when it skips it. To run it too, on `127.0.0.1` only:
+
+```console
+MICRODNS_TEST_PEBBLE=/path/to/pebble MICRODNS_TEST_CERTBOT=/path/to/certbot cabal test
+```
 
 ## Website
 

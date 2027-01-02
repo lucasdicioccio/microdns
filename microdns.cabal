@@ -20,6 +20,7 @@ maintainer:         lucas@dicioccio.fr
 -- copyright:
 category: Networking
 extra-doc-files: CHANGELOG.md
+extra-source-files: examples/certbot-hook.sh
 
 executable microdns
     main-is:          Main.hs
@@ -27,6 +28,7 @@ executable microdns
     -- Modules included in this executable, other than Main.
     other-modules: MicroDNS
                  , MicroDNS.Authorization
+                 , MicroDNS.Challenge
                  , MicroDNS.DynamicRegistration
                  , MicroDNS.IPAddress
                  , MicroDNS.DAI
@@ -83,6 +85,8 @@ test-suite microdns-test
     -- the executable itself, run by ServerSpec
     build-tool-depends: microdns:microdns
     other-modules:    ServerSpec
+                    , AcmeSpec
+                    , ChallengeSpec
                     , SourcesSpec
                     , MiddlewareSpec
                     , RateLimitSpec
@@ -90,6 +94,7 @@ test-suite microdns-test
                     , RecordStoreSpec
                     , RegistrationSpec
                     , MicroDNS.Authorization
+                    , MicroDNS.Challenge
                     , MicroDNS.DAI
                     , MicroDNS.Handler
                     , MicroDNS.IPAddress
@@ -108,7 +113,9 @@ test-suite microdns-test
         bytestring >= 0.12.1 && < 0.13,
         containers >= 0.6.8 && < 0.8,
         cryptohash-sha256 >= 0.11.102 && < 0.12,
+        directory >= 1.3 && < 1.4,
         dns >= 4.2.0 && < 4.3,
+        entropy >= 0.4.1 && < 0.5,
         text >= 2.1.1 && < 2.2,
         iproute >= 1.7.12 && < 1.8,
         ip >= 1.7.8 && < 1.8,

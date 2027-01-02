@@ -13,7 +13,9 @@ import qualified Net.IPv4 as IPv4
 import qualified Network.DNS as DNS
 import System.Exit (exitFailure)
 
+import AcmeSpec (acmeChecks)
 import AuthorizationSpec (authorizationChecks)
+import ChallengeSpec (challengeChecks)
 import MicroDNS.IPAddress (ipv4ToIP)
 import MicroDNS.Transport
 import MiddlewareSpec (middlewareChecks)
@@ -106,7 +108,9 @@ main = do
     recordStoreOk <- runChecks "record store" recordStoreChecks
     authorizationOk <- runChecks "authorization" authorizationChecks
     registrationOk <- runChecks "registration" registrationChecks
-    unless (null failures && null transportFailures && middlewareOk && rateLimitOk && serverOk && sourcesOk && recordStoreOk && authorizationOk && registrationOk) exitFailure
+    challengeOk <- runChecks "challenge zone" challengeChecks
+    acmeOk <- either (\why -> putStrLn ("SKIPPED: ACME checks: " <> why) >> pure True) (runChecks "ACME") =<< acmeChecks
+    unless (null failures && null transportFailures && middlewareOk && rateLimitOk && serverOk && sourcesOk && recordStoreOk && authorizationOk && registrationOk && challengeOk && acmeOk) exitFailure
   where
     runChecks :: String -> [(String, IO Bool)] -> IO Bool
     runChecks kind checks = do

@@ -33,6 +33,10 @@ module MicroDNS.Authorization (
     authorizeDelete,
     deleteRecords,
 
+    -- * enrolling tenants
+    authorizeEnrol,
+    enrolledGrant,
+
     -- * reading records
     ListAuthorized,
     authorizeList,
@@ -185,6 +189,24 @@ authorizeDelete auth defaultApex creds typ apex leaf =
         NoMethod -> pure $ Left NoCredentials
         ByHmac -> pure $ Left MethodDisabled
         ByToken -> withToken auth creds $ decideByGrants Delete defaultApex typ apex leaf
+
+{- | Decides whether a request may make a tenant at a leaf of an apex, as
+'authorizeDelete' does. The leaf is drawn by the server, so only a grant for
+every name below the apex can cover it.
+-}
+authorizeEnrol :: Authenticator -> Apex -> Credentials -> Text -> IO (Either AuthError (ActionAuthorized 'Enrol))
+authorizeEnrol auth apex creds leaf =
+    case credentialsMethod creds of
+        NoMethod -> pure $ Left NoCredentials
+        ByHmac -> pure $ Left MethodDisabled
+        ByToken -> withToken auth creds $ decideByGrants Enrol apex TXT Nothing leaf
+
+-- | The leaf of an enrolment, and the grant of its tenant: that name's TXT only.
+enrolledGrant :: ActionAuthorized 'Enrol -> (Text, Grant)
+enrolledGrant auth = (renderLabels leaf, Grant apex (Exact leaf) (Set.singleton TXT) (Set.fromList [Set, Delete]))
+  where
+    -- the name of a tenant is one label below the apex
+    (leaf, apex) = splitAt 1 $ Text.splitOn "." $ Text.dropWhileEnd (== '.') $ Text.decodeUtf8 $ authorizedName auth
 
 -- | The callers' types say which action this is the leave for.
 decideByGrants :: Action -> Apex -> RecordType -> Maybe Text -> Text -> [Grant] -> Either AuthError (ActionAuthorized action)
